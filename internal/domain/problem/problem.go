@@ -77,6 +77,7 @@ const (
 	CodeUnbornHeadMismatch            Code = "UNBORN_HEAD_MISMATCH"
 	CodeContentBoundaryViolation      Code = "CONTENT_BOUNDARY_VIOLATION"
 	CodeGitCommandFailed              Code = "GIT_COMMAND_FAILED"
+	CodeGitTransportAuthFailed        Code = "GIT_TRANSPORT_AUTH_FAILED"
 	CodePolicyBundleMissing           Code = "POLICY_BUNDLE_MISSING"
 	CodePolicyBundleStale             Code = "POLICY_BUNDLE_STALE"
 	CodeConfigurationInvalid          Code = "CONFIGURATION_INVALID"
