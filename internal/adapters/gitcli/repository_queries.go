@@ -209,6 +209,7 @@ func (repository *Repository) RemoteBranches(ctx context.Context, identity port.
 	}
 	return branches, nil
 }
+
 // ReleaseTagsAt lists local release tags pointing at a fetched revision.
 // ReleaseTagsAt lists local release tags pointing at a fetched revision.
 func (repository *Repository) ReleaseTagsAt(ctx context.Context, identity port.RepositoryIdentity, revision string) ([]string, error) {

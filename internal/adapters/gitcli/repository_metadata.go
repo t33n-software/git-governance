@@ -14,6 +14,7 @@ import (
 // hotfix manifest cursors live in repository_state_records.go.
 
 const workflowBasesConfigKey = "git-governance.workflow-bases"
+
 // StoreWorkflowBase records the actual remote base selected by a specialized
 // workflow in local Git configuration. Later hook and sync validation can use
 // this value without guessing from the branch name.
