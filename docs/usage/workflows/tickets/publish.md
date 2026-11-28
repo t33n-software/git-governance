@@ -32,7 +32,12 @@ The workflow validates the commit series, checks base freshness, and
 conditionally rebases only an unpublished branch. It then runs the configured
 full local quality suite once on the final publish candidate and records a
 short-lived, revision-bound local Git-metadata proof. Pre-push still validates
-the actual ref update, branch policy, base freshness, and fast-forward safety.
+the actual ref update, branch policy, base freshness, and fast-forward safety,
+and it verifies Git transport authentication through the same non-interactive
+probe as `doctor` before the first push, so a missing credential fails closed
+with the named `GIT_TRANSPORT_AUTH_FAILED` verdict before any remote mutation;
+a credential lost later in the run reports the same verdict through the shared
+Git operation boundary.
 It reuses that proof only when its revision, base, quality configuration,
 toolchain, gate selection, remote, and clean-worktree bindings still match;
 otherwise it runs the full suite as a fallback. Interactive publication reports

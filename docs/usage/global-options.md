@@ -39,6 +39,13 @@ The interactive
 [GitHub App authentication](authentication.md). Never pass a GitHub token as a
 flag or save credentials in preferences.
 
+Authentication is derived from the selected remote and its host, never from a
+local directory. `--repo` selects which repository to operate on; it never
+changes which credential applies, and passing it with the current repository's
+own path is accepted silently as redundant. A missing or rejected Git transport
+credential is reported as the named `GIT_TRANSPORT_AUTH_FAILED` verdict
+identically with and without `--repo`.
+
 When an interactive human workflow completes a remote refresh, its success
 header starts with:
 

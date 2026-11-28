@@ -32,7 +32,17 @@ remote-tracking reference (an expected and harmless state in the governed
 flow), and of the checkout shape: a detached HEAD in an ephemeral CI checkout
 probes identically. The probe disables terminal prompts, skips hooks, and
 never creates or updates a remote ref. A missing, expired, or unauthorized
-Git transport credential makes `doctor` return a classified error. GitHub App
+Git transport credential makes `doctor` return the named verdict
+`GIT_TRANSPORT_AUTH_FAILED` (field `Git transport authentication`, exit code 5),
+whose remediation points at SSH or Git Credential Manager and at this probe for
+verification. The same verdict is produced passively at the shared Git
+operation boundary of every command — fetch, push, and their workflow steps —
+whenever the underlying Git output carries a transport authentication signal,
+so the diagnosis is identical with and without `--repo`. Non-authenticated Git
+failures keep their previous classification. The governed ticket publication
+verifies this capability before its first push, so a missing credential fails
+closed before any remote mutation; compositions without the capability keep
+their previous behavior. GitHub App
 API authentication remains separate; inspect it with `auth status github` and
 see [GitHub App authentication](authentication.md).
 
