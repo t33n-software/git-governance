@@ -73,7 +73,8 @@ func (application *application) services() services {
 		!application.runtime.HotfixPropagationPublisherEnabled()
 	tickets := workflow.NewTicketService(branches, sync, git, qualityRunner, publisher).
 		WithScratchMerger(scratch).
-		WithIntegrationLineReturn(integrationLineReturn)
+		WithIntegrationLineReturn(integrationLineReturn).
+		WithTransportAuthPreflight(integrationLineReturn)
 	if finalQuality.Available() {
 		sync.WithFinalQualityGate(finalQuality)
 		tickets.WithFinalQualityGate(finalQuality)
