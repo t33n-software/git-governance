@@ -2,11 +2,10 @@ package policy
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 // DoctorService performs read-only local diagnostics.
@@ -50,6 +49,7 @@ type DoctorResult struct {
 	Repository          port.RepositoryIdentity `json:"repository"`
 	Checks              []Check                 `json:"checks"`
 	authenticationError error
+	signingError        error
 }
 
 // Run checks the repository and configuration without installing, repairing,
@@ -75,7 +75,7 @@ func (service *DoctorService) RunForRemote(
 			Remediation: "retry with an active context",
 		}, ctx.Err())
 	}
-	result := DoctorResult{Checks: make([]Check, 0, 10)}
+	result := DoctorResult{Checks: make([]Check, 0, 14)}
 	if service.git == nil {
 		result.Checks = append(result.Checks, Check{
 			Name:   "git repository",
@@ -90,6 +90,19 @@ func (service *DoctorService) RunForRemote(
 			Rule:        "doctor requires Git transport authentication diagnostics",
 			Remediation: "repair the Git runtime composition and retry doctor",
 		}))
+		result.appendSigningFailure(problem.New(problem.Details{
+			Code:        problem.CodeConfigurationUnavailable,
+			Category:    problem.CategoryConfig,
+			Field:       "Commit signing configuration",
+			Expected:    "a configured commit-signing inspector",
+			Rule:        "doctor requires commit-signing diagnostics",
+			Remediation: "repair the Git runtime composition and retry doctor",
+		}))
+		result.Checks = append(result.Checks, Check{
+			Name:   "Commit signing proof",
+			OK:     false,
+			Detail: "commit-signing inspector is not configured",
+		})
 	} else {
 		version, err := service.git.Version(ctx)
 		if err != nil {
@@ -134,244 +147,9 @@ func (result DoctorResult) AuthenticationError() error {
 	return result.authenticationError
 }
 
-func (result *DoctorResult) appendRepositoryChecks(ctx context.Context, git port.GitRepository, repository port.RepositoryIdentity) {
-	result.Checks = append(result.Checks, Check{
-		Name:   "git repository",
-		OK:     true,
-		Detail: repository.Root,
-	})
-
-	hasCommits, commitErr := git.HasCommits(ctx, repository)
-	if commitErr != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "repository history",
-			OK:     false,
-			Detail: commitErr.Error(),
-		})
-	} else {
-		detail := "repository has at least one commit"
-		if !hasCommits {
-			detail = "repository has no commits; branch creation is unavailable"
-		}
-		result.Checks = append(result.Checks, Check{
-			Name:   "repository history",
-			OK:     hasCommits,
-			Detail: detail,
-		})
-	}
-
-	if _, err := git.RemoteURL(ctx, repository); err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "selected remote",
-			OK:     false,
-			Detail: err.Error(),
-		})
-	} else {
-		result.Checks = append(result.Checks, Check{
-			Name:   "selected remote",
-			OK:     true,
-			Detail: repository.Remote + " is configured",
-		})
-	}
-
-	operation, active, err := git.ActiveOperation(ctx, repository)
-	if err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Git operation state",
-			OK:     false,
-			Detail: err.Error(),
-		})
-	} else if active {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Git operation state",
-			OK:     false,
-			Detail: operation + " is in progress; complete or abort it before governed mutations",
-		})
-	} else {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Git operation state",
-			OK:     true,
-			Detail: "no merge, rebase, or cherry-pick is in progress",
-		})
-	}
-
-	result.appendGitAuthenticationCheck(ctx, git, repository)
-}
-
-func (result *DoctorResult) appendGitAuthenticationCheck(
-	ctx context.Context,
-	git port.GitRepository,
-	repository port.RepositoryIdentity,
-) {
-	authenticator, ok := git.(port.GitTransportAuthenticator)
-	if !ok {
-		result.appendGitAuthenticationFailure(problem.New(problem.Details{
-			Code:        problem.CodeConfigurationUnavailable,
-			Category:    problem.CategoryConfig,
-			Field:       "Git authentication",
-			Expected:    "a Git transport authentication inspector",
-			Rule:        "doctor verifies Git transport authentication before governed work",
-			Remediation: "repair the Git adapter and retry doctor",
-		}))
-		return
-	}
-	if err := authenticator.CheckTransportAuthentication(ctx, repository); err != nil {
-		result.appendGitAuthenticationFailure(err)
-		return
-	}
-	result.Checks = append(result.Checks, Check{
-		Name:   "Git authentication",
-		OK:     true,
-		Detail: "authenticated dry-run push succeeded without an interactive prompt",
-	})
-}
-
-func (result *DoctorResult) appendGitAuthenticationFailure(err error) {
-	if _, classified := problem.As(err); !classified {
-		err = problem.Wrap(problem.Details{
-			Code:        problem.CodeGitCommandFailed,
-			Category:    problem.CategoryGit,
-			Field:       "Git authentication",
-			Expected:    "a non-interactive credential capable of an authenticated dry-run push",
-			Rule:        "doctor verifies Git transport authentication without mutating remote references",
-			Remediation: "authenticate Git transport with SSH or Git Credential Manager and retry doctor",
-		}, err)
-	}
-	detail := "Git transport authentication could not be verified"
-	if err != nil {
-		detail = err.Error()
-	}
-	result.Checks = append(result.Checks, Check{
-		Name:   "Git authentication",
-		OK:     false,
-		Detail: detail,
-	})
-	result.authenticationError = err
-}
-
-func (result *DoctorResult) appendToolChecks(ctx context.Context, tools port.ToolInspector) {
-	if tools == nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "runtime platform",
-			OK:     false,
-			Detail: "tool inspector is not configured",
-		})
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook executable",
-			OK:     false,
-			Detail: "tool inspector is not configured",
-		})
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook configuration",
-			OK:     false,
-			Detail: "tool inspector is not configured",
-		})
-		return
-	}
-	operatingSystem, architecture := tools.Platform()
-	result.Checks = append(result.Checks, Check{
-		Name:   "runtime platform",
-		OK:     operatingSystem != "" && architecture != "",
-		Detail: operatingSystem + "/" + architecture,
-	})
-	version, err := tools.Version(ctx, "lefthook")
-	if err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook executable",
-			OK:     false,
-			Detail: err.Error(),
-		})
-	} else {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook executable",
-			OK:     true,
-			Detail: version,
-		})
-	}
-	if result.Repository.Root == "" {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook configuration",
-			OK:     false,
-			Detail: "repository root is unavailable",
-		})
-		return
-	}
-	exists, err := tools.FileExists(filepath.Join(result.Repository.Root, "lefthook.yml"))
-	if err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "Lefthook configuration",
-			OK:     false,
-			Detail: err.Error(),
-		})
-		return
-	}
-	result.Checks = append(result.Checks, Check{
-		Name:   "Lefthook configuration",
-		OK:     exists,
-		Detail: lefthookConfigurationDetail(exists),
-	})
-}
-
-func (result *DoctorResult) appendPolicyCheck(ctx context.Context, policy port.PolicyInspector) {
-	if policy == nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "local policy",
-			OK:     false,
-			Detail: "policy inspector is not configured",
-		})
-		return
-	}
-	status, err := policy.Status(ctx, result.Repository)
-	if err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "local policy",
-			OK:     false,
-			Detail: err.Error(),
-		})
-		return
-	}
-	result.Checks = append(result.Checks, Check{
-		Name:   "local policy",
-		OK:     true,
-		Detail: status.Detail,
-	})
-}
-
-func (result *DoctorResult) appendConfigurationCheck(ctx context.Context, store port.PreferencesStore) {
-	if store == nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "user configuration",
-			OK:     false,
-			Detail: "preferences store is not configured",
-		})
-		return
-	}
-	preferences, err := store.Load(ctx)
-	if err != nil {
-		result.Checks = append(result.Checks, Check{
-			Name:   "user configuration",
-			OK:     false,
-			Detail: err.Error(),
-		})
-		return
-	}
-	result.Checks = append(result.Checks, Check{
-		Name:   "user configuration",
-		OK:     true,
-		Detail: configurationDetail(preferences),
-	})
-}
-
-func configurationDetail(preferences port.Preferences) string {
-	if preferences.DefaultKey == nil {
-		return "configuration is readable; no default ticket key is set"
-	}
-	return "configuration is readable; default ticket key is " + preferences.DefaultKey.String()
-}
-
-func lefthookConfigurationDetail(exists bool) string {
-	if exists {
-		return "lefthook.yml is present"
-	}
-	return "lefthook.yml is not present"
+// SigningError returns the fail-closed commit-signing readiness error, if
+// doctor could not prove the signing configuration, the canary signature, or
+// the lane machine-identity injection.
+func (result DoctorResult) SigningError() error {
+	return result.signingError
 }

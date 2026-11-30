@@ -2,15 +2,19 @@ package workflow
 
 import (
 	"context"
+	"strings"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
 )
 
 // AlignReleasePromotionBaseRequest describes an explicit, release-preparation
-// merge of the current main line into a release stabilization branch.
+// merge of the current main line into a release stabilization branch. Body
+// carries the mandatory pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md whenever
+// CreatePullRequest is set.
 type AlignReleasePromotionBaseRequest struct {
 	Repository        port.RepositoryIdentity
 	Release           branch.BranchName
@@ -19,23 +23,25 @@ type AlignReleasePromotionBaseRequest struct {
 	CreatePullRequest bool
 	Draft             bool
 	Resume            bool
+	Body              string
 	DryRun            bool
 }
 
 // AlignReleasePromotionBaseResult records the controlled alignment and its
 // optional publication back to the frozen release line.
 type AlignReleasePromotionBaseResult struct {
-	Branch             branch.BranchName
-	Release            branch.BranchName
-	Main               branch.BranchName
-	PullRequest        port.PullRequest
-	MissingMainCommits bool
-	Merged             bool
-	Resumed            bool
-	Pushed             bool
-	PublishedURL       string
-	Quality            *port.QualityResult
-	DryRun             bool
+	Branch                branch.BranchName
+	Release               branch.BranchName
+	Main                  branch.BranchName
+	PullRequest           port.PullRequest
+	MissingMainCommits    bool
+	Merged                bool
+	Resumed               bool
+	Pushed                bool
+	PublishedURL          string
+	IntegrationLineReturn *IntegrationLineReturn
+	Quality               *port.QualityResult
+	DryRun                bool
 }
 
 // AlignReleasePromotionBase merges main into a release-preparation working
@@ -66,6 +72,9 @@ func (service *ReleaseService) AlignReleasePromotionBase(
 			"set Push before requesting provider pull-request creation",
 		)
 	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return AlignReleasePromotionBaseResult{}, pullRequestBodyRequired()
+	}
 	if request.Resume && request.DryRun {
 		return AlignReleasePromotionBaseResult{}, invalidWorkflowInput(
 			"promotion-base alignment cannot resume in a dry run",
@@ -74,6 +83,13 @@ func (service *ReleaseService) AlignReleasePromotionBase(
 	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
+		return AlignReleasePromotionBaseResult{}, err
+	}
+	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
+	if err != nil {
+		return AlignReleasePromotionBaseResult{}, err
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, releaseBase); err != nil {
 		return AlignReleasePromotionBaseResult{}, err
 	}
 	if _, err := service.branches.Validate(ctx, branchValidationRequest(repository, request.Branch)); err != nil {
@@ -88,10 +104,6 @@ func (service *ReleaseService) AlignReleasePromotionBase(
 			"promotion-base alignment may mutate only the checked-out stabilization branch",
 			"switch to the requested release-preparation branch before retrying",
 		)
-	}
-	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
-	if err != nil {
-		return AlignReleasePromotionBaseResult{}, err
 	}
 	storedBase, found, err := service.git.WorkflowBase(ctx, repository, request.Branch)
 	if err != nil {
@@ -111,7 +123,7 @@ func (service *ReleaseService) AlignReleasePromotionBase(
 		Branch:      request.Branch,
 		Release:     request.Release,
 		Main:        main,
-		PullRequest: promotionBaseAlignmentPullRequest(request.Branch, request.Release, request.Draft),
+		PullRequest: promotionBaseAlignmentPullRequest(request.Branch, request.Release, request.Draft, request.Body),
 		DryRun:      request.DryRun,
 	}
 	if request.DryRun {
@@ -214,11 +226,12 @@ func (service *ReleaseService) AlignReleasePromotionBase(
 	if !request.CreatePullRequest {
 		return result, nil
 	}
-	publishedURL, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
+	published, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
 	if err != nil {
 		return AlignReleasePromotionBaseResult{}, err
 	}
-	result.PublishedURL = publishedURL
+	result.PublishedURL = published.URL
+	result.IntegrationLineReturn = published.IntegrationLineReturn
 	return result, nil
 }
 
@@ -340,11 +353,12 @@ func (service *ReleaseService) resumeReleasePromotionAlignment(
 	if !request.CreatePullRequest {
 		return result, nil
 	}
-	publishedURL, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
+	published, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
 	if err != nil {
 		return AlignReleasePromotionBaseResult{}, err
 	}
-	result.PublishedURL = publishedURL
+	result.PublishedURL = published.URL
+	result.IntegrationLineReturn = published.IntegrationLineReturn
 	return result, nil
 }
 
@@ -352,7 +366,7 @@ func branchValidationRequest(repository port.RepositoryIdentity, name branch.Bra
 	return branchapp.ValidateRequest{Repository: repository, Name: name}
 }
 
-func promotionBaseAlignmentPullRequest(worker, release branch.BranchName, draft bool) port.PullRequest {
+func promotionBaseAlignmentPullRequest(worker, release branch.BranchName, draft bool, body string) port.PullRequest {
 	id, _ := worker.Ticket()
 	slug, _ := worker.Slug()
 	return port.PullRequest{
@@ -360,6 +374,7 @@ func promotionBaseAlignmentPullRequest(worker, release branch.BranchName, draft 
 		Target: release,
 		Ticket: id,
 		Title:  id.String() + ": " + slug.String(),
+		Body:   body,
 		Draft:  draft,
 	}
 }

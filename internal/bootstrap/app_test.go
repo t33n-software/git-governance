@@ -7,13 +7,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
+// TestCommandTreeAndVersion pins the help and version surfaces against the
+// command registry — the contract-test law for projections. Canonical
+// convention: docs/conventions/cli/testing-and-verification.md.
 func TestCommandTreeAndVersion(t *testing.T) {
 	t.Parallel()
 
@@ -113,7 +116,7 @@ func TestDryRunCommandContractsCoverWorkflowSurfaces(t *testing.T) {
 	}{
 		{
 			name:    "branch create",
-			current: "feature/ABC-123-add-export",
+			current: "develop",
 			args:    []string{"branch", "create", "--family", "feature", "--key", "ABC", "--ticket", "123", "--slug", "new-export"},
 		},
 		{
@@ -128,7 +131,7 @@ func TestDryRunCommandContractsCoverWorkflowSurfaces(t *testing.T) {
 		},
 		{
 			name:    "ticket start",
-			current: "feature/ABC-123-add-export",
+			current: "develop",
 			args:    []string{"workflow", "ticket", "start", "--family", "feature", "--key", "ABC", "--ticket", "123", "--slug", "new-export", "--scratch"},
 		},
 		{
@@ -184,6 +187,11 @@ func TestDryRunCommandContractsCoverWorkflowSurfaces(t *testing.T) {
 			args:    []string{"workflow", "cleanup", "--branch", "scratch/ABC-123-experiment"},
 		},
 		{
+			name:    "shared-line refresh",
+			current: "develop",
+			args:    []string{"branch", "refresh-shared-lines"},
+		},
+		{
 			name:    "doctor",
 			current: "feature/ABC-123-add-export",
 			args:    []string{"doctor"},
@@ -209,13 +217,15 @@ func TestDryRunCommandContractsCoverWorkflowSurfaces(t *testing.T) {
 	}
 }
 
+// TestCompletionCommandsGenerateScripts runs sequentially on purpose: cobra
+// keeps the registered flag-completion functions in a process-global registry
+// and stamps flag annotations across that registry during script generation,
+// so parallel generation or execution over separate command trees races
+// inside cobra.
 func TestCompletionCommandsGenerateScripts(t *testing.T) {
-	t.Parallel()
-
 	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
 		shell := shell
 		t.Run(shell, func(t *testing.T) {
-			t.Parallel()
 			command := New(BuildInfo{Version: "test"})
 			output := &bytes.Buffer{}
 			command.SetOut(output)
@@ -586,9 +596,29 @@ func (*prePushGit) InspectPushUpdate(context.Context, port.RepositoryIdentity, b
 var _ port.GitRepository = (*prePushGit)(nil)
 
 type commandGit struct {
-	current       branch.BranchName
-	messages      []string
-	workflowBases map[string]branch.TargetBase
+	current           branch.BranchName
+	messages          []string
+	workflowBases     map[string]branch.TargetBase
+	workflowBaseErr   error
+	remoteURL         string
+	remoteURLErr      error
+	discoverErr       error
+	signingConfig     port.SigningConfiguration
+	signingProofErr   error
+	hasCommits        bool
+	anyRef            bool
+	existingBranches  map[string]bool
+	stagedQueue       []bool
+	pushErr           error
+	pushed            []branch.BranchName
+	fetchErr          error
+	subjectsErr       error
+	operationTimeouts []time.Duration
+	headCommits       int
+	countHeadErr      error
+	hookBoundary      bool
+	hookBndryErr      error
+	restoreErr        error
 }
 
 func newCommandGit(t *testing.T, current string, messages []string) *commandGit {
@@ -600,10 +630,26 @@ func newCommandGit(t *testing.T, current string, messages []string) *commandGit 
 	return &commandGit{
 		current:  name,
 		messages: append([]string(nil), messages...),
+		signingConfig: port.SigningConfiguration{
+			SigningEnabled:         true,
+			Format:                 "ssh",
+			SigningKey:             "C:/keys/signing.key",
+			SigningKeyReadable:     true,
+			UserName:               "Lane Tester",
+			UserEmail:              "lane@example.invalid",
+			AllowedSignersFile:     "C:/keys/allowed_signers",
+			AllowedSignersReadable: true,
+		},
+		hasCommits:   true,
+		headCommits:  1,
+		hookBoundary: true,
 	}
 }
 
-func (*commandGit) Discover(context.Context, string) (port.RepositoryIdentity, error) {
+func (git *commandGit) Discover(context.Context, string) (port.RepositoryIdentity, error) {
+	if git.discoverErr != nil {
+		return port.RepositoryIdentity{}, git.discoverErr
+	}
 	return port.RepositoryIdentity{Root: "C:/repo", Remote: "origin"}, nil
 }
 
@@ -611,7 +657,13 @@ func (*commandGit) Version(context.Context) (string, error) {
 	return "git version test", nil
 }
 
-func (*commandGit) RemoteURL(context.Context, port.RepositoryIdentity) (string, error) {
+func (git *commandGit) RemoteURL(context.Context, port.RepositoryIdentity) (string, error) {
+	if git.remoteURLErr != nil {
+		return "", git.remoteURLErr
+	}
+	if git.remoteURL != "" {
+		return git.remoteURL, nil
+	}
 	return "https://example.invalid/repo.git", nil
 }
 
@@ -623,8 +675,16 @@ func (*commandGit) CheckTransportAuthentication(context.Context, port.Repository
 	return nil
 }
 
-func (*commandGit) HasCommits(context.Context, port.RepositoryIdentity) (bool, error) {
-	return true, nil
+func (git *commandGit) SigningConfiguration(context.Context, port.RepositoryIdentity) (port.SigningConfiguration, error) {
+	return git.signingConfig, nil
+}
+
+func (git *commandGit) ProveSigningCapability(context.Context, port.RepositoryIdentity, port.SigningConfiguration) error {
+	return git.signingProofErr
+}
+
+func (git *commandGit) HasCommits(context.Context, port.RepositoryIdentity) (bool, error) {
+	return git.hasCommits, nil
 }
 
 func (*commandGit) IsWorktreeClean(context.Context, port.RepositoryIdentity) (bool, error) {
@@ -639,7 +699,10 @@ func (*commandGit) ValidateBranchRef(context.Context, port.RepositoryIdentity, b
 	return nil
 }
 
-func (*commandGit) BranchExists(context.Context, port.RepositoryIdentity, branch.BranchName) (bool, error) {
+func (git *commandGit) BranchExists(_ context.Context, _ port.RepositoryIdentity, name branch.BranchName) (bool, error) {
+	if git.existingBranches != nil {
+		return git.existingBranches[name.String()], nil
+	}
 	return false, nil
 }
 
@@ -647,8 +710,27 @@ func (*commandGit) OfficialBranchesForTicket(context.Context, port.RepositoryIde
 	return nil, nil
 }
 
-func (*commandGit) Fetch(context.Context, port.RepositoryIdentity) error {
-	return nil
+func (git *commandGit) Fetch(context.Context, port.RepositoryIdentity) error {
+	return git.fetchErr
+}
+
+func (git *commandGit) LocalBranches(context.Context, port.RepositoryIdentity) ([]branch.BranchName, error) {
+	return []branch.BranchName{git.current}, nil
+}
+
+func (*commandGit) WorktreeList(context.Context, port.RepositoryIdentity) ([]port.WorktreeEntry, error) {
+	return nil, nil
+}
+
+func (*commandGit) RemoteBranches(context.Context, port.RepositoryIdentity) ([]branch.BranchName, error) {
+	return nil, nil
+}
+
+func (git *commandGit) CommitSubjects(context.Context, port.RepositoryIdentity) ([]string, error) {
+	if git.subjectsErr != nil {
+		return nil, git.subjectsErr
+	}
+	return git.messages, nil
 }
 
 func (*commandGit) TargetBaseExists(context.Context, port.RepositoryIdentity, branch.TargetBase) (bool, error) {
@@ -673,6 +755,9 @@ func (git *commandGit) ClearWorkflowBase(_ context.Context, _ port.RepositoryIde
 }
 
 func (git *commandGit) WorkflowBase(_ context.Context, _ port.RepositoryIdentity, name branch.BranchName) (branch.TargetBase, bool, error) {
+	if git.workflowBaseErr != nil {
+		return branch.TargetBase{}, false, git.workflowBaseErr
+	}
 	base, found := git.workflowBases[name.String()]
 	return base, found, nil
 }
@@ -725,7 +810,12 @@ func (*commandGit) HasUnmergedConflicts(context.Context, port.RepositoryIdentity
 	return false, nil
 }
 
-func (*commandGit) HasStagedChanges(context.Context, port.RepositoryIdentity) (bool, error) {
+func (git *commandGit) HasStagedChanges(context.Context, port.RepositoryIdentity) (bool, error) {
+	if len(git.stagedQueue) > 0 {
+		staged := git.stagedQueue[0]
+		git.stagedQueue = git.stagedQueue[1:]
+		return staged, nil
+	}
 	return true, nil
 }
 
@@ -737,8 +827,64 @@ func (*commandGit) Commit(context.Context, port.RepositoryIdentity, commitmsg.Me
 	return nil
 }
 
-func (*commandGit) Push(context.Context, port.RepositoryIdentity, branch.BranchName, bool) error {
+func (git *commandGit) Push(_ context.Context, _ port.RepositoryIdentity, name branch.BranchName, _ bool) error {
+	git.pushed = append(git.pushed, name)
+	return git.pushErr
+}
+
+// WithOperationTimeout records the mutation budget the application applies to
+// the genesis mutation surface and returns the same fake.
+func (git *commandGit) WithOperationTimeout(timeout time.Duration) port.GitRepository {
+	git.operationTimeouts = append(git.operationTimeouts, timeout)
+	return git
+}
+
+// RestoreUnbornState accepts the genesis compensation as a recorded no-op.
+func (git *commandGit) RestoreUnbornState(context.Context, port.RepositoryIdentity) error {
+	return git.restoreErr
+}
+
+// CountHeadCommits reports the fake's genesis commit count.
+func (git *commandGit) CountHeadCommits(context.Context, port.RepositoryIdentity) (int, error) {
+	return git.headCommits, git.countHeadErr
+}
+
+// HookBoundaryPresent reports the fake's hook-boundary state.
+func (git *commandGit) HookBoundaryPresent(context.Context, port.RepositoryIdentity) (bool, error) {
+	return git.hookBoundary, git.hookBndryErr
+}
+
+// PreviewStage resolves a fixed content-set preview for the governed
+// repository birth.
+func (*commandGit) PreviewStage(context.Context, port.RepositoryIdentity, []string) ([]string, error) {
+	return []string{"README.md"}, nil
+}
+
+// HasAnyRef reports the fake's configured reference state.
+func (git *commandGit) HasAnyRef(context.Context, port.RepositoryIdentity) (bool, error) {
+	return git.anyRef, nil
+}
+
+// VerifyCommitSignature accepts the fake's genesis commit signature.
+func (*commandGit) VerifyCommitSignature(context.Context, port.RepositoryIdentity, string) error {
 	return nil
+}
+
+// InstallHooks reports the canonical hook boundary as installed.
+func (*commandGit) InstallHooks(
+	context.Context,
+	port.RepositoryIdentity,
+	port.HookManagerInvocation,
+) (port.HookInstallation, error) {
+	return port.HookInstallation{
+		Directory: "C:/repo/.git/hooks",
+		Hooks:     []string{"commit-msg", "pre-push"},
+	}, nil
+}
+
+// ResolveRevision resolves every born ref to the same fake genesis revision.
+func (*commandGit) ResolveRevision(context.Context, port.RepositoryIdentity, string) (string, error) {
+	return "0123456789abcdef0123456789abcdef01234567", nil
 }
 
 func (git *commandGit) InspectPushUpdate(context.Context, port.RepositoryIdentity, branch.TargetBase, string, string) (port.PushUpdateInspection, error) {

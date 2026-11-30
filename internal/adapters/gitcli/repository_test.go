@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 type recordedCall struct {
@@ -59,6 +59,22 @@ type environmentFakeRunner struct {
 	environments [][]string
 }
 
+// deadlineRunner records the per-process budget every invocation receives
+// through its context deadline.
+type deadlineRunner struct {
+	remaining []time.Duration
+}
+
+func (runner *deadlineRunner) run(ctx context.Context, _ string, _ io.Reader, _ ...string) processResult {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		runner.remaining = append(runner.remaining, time.Until(deadline))
+		return processResult{stdout: "git version test"}
+	}
+	runner.remaining = append(runner.remaining, -1)
+	return processResult{stdout: "git version test"}
+}
+
 func (runner *environmentFakeRunner) runWithEnvironment(
 	ctx context.Context,
 	directory string,
@@ -68,6 +84,39 @@ func (runner *environmentFakeRunner) runWithEnvironment(
 ) processResult {
 	runner.environments = append(runner.environments, append([]string(nil), environment...))
 	return runner.fakeRunner.run(ctx, directory, stdin, arguments...)
+}
+
+func TestRepositoryWithOperationTimeoutScopesThePerProcessBudget(t *testing.T) {
+	t.Parallel()
+
+	runner := &deadlineRunner{}
+	repository := &Repository{runner: runner, timeout: time.Second}
+	scoped := repository.WithOperationTimeout(90 * time.Second)
+	if _, err := scoped.Version(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.Version(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defensive := repository.WithOperationTimeout(0)
+	if _, err := defensive.Version(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.remaining) != 3 {
+		t.Fatalf("recorded budgets = %v", runner.remaining)
+	}
+	if runner.remaining[0] < 80*time.Second {
+		t.Fatalf("the scoped budget = %v, want roughly 90s", runner.remaining[0])
+	}
+	if repository.timeout != time.Second {
+		t.Fatalf("the shared adapter mutated its timeout: %v", repository.timeout)
+	}
+	if runner.remaining[1] > 2*time.Second {
+		t.Fatalf("the original budget = %v, want roughly 1s", runner.remaining[1])
+	}
+	if runner.remaining[2] > 2*time.Second {
+		t.Fatalf("the defensive budget = %v, want roughly 1s", runner.remaining[2])
+	}
 }
 
 func TestRepositoryReadOperations(t *testing.T) {
@@ -212,20 +261,18 @@ func TestCheckTransportAuthenticationUsesNonInteractiveDryRunPush(t *testing.T) 
 	identity := testIdentity()
 	t.Run("succeeds through the environment-aware process runner", func(t *testing.T) {
 		runner := &environmentFakeRunner{fakeRunner: &fakeRunner{results: []processResult{
-			{stdout: "feature/ABC-123-add-export\n"},
 			{},
 		}}}
 		repository := &Repository{runner: runner, timeout: time.Second}
 		if err := repository.CheckTransportAuthentication(context.Background(), identity); err != nil {
 			t.Fatalf("CheckTransportAuthentication() error = %v", err)
 		}
-		if len(runner.calls) != 2 || len(runner.environments) != 2 {
+		if len(runner.calls) != 1 || len(runner.environments) != 1 {
 			t.Fatalf("authentication calls=%#v environments=%#v", runner.calls, runner.environments)
 		}
-		assertCall(t, runner.calls[0], identity.Root, "", "branch", "--show-current")
 		assertCall(
 			t,
-			runner.calls[1],
+			runner.calls[0],
 			identity.Root,
 			"",
 			"push",
@@ -233,23 +280,34 @@ func TestCheckTransportAuthenticationUsesNonInteractiveDryRunPush(t *testing.T) 
 			"--no-verify",
 			"--porcelain",
 			identity.Remote,
-			"HEAD:refs/heads/feature/ABC-123-add-export",
+			"HEAD:refs/git-governance/doctor-probe",
 		)
-		for _, environment := range runner.environments {
-			if strings.Join(environment, ",") != strings.Join(noPromptGitEnvironment, ",") {
-				t.Fatalf("non-interactive environment = %#v", environment)
-			}
+		if strings.Join(runner.environments[0], ",") != strings.Join(noPromptGitEnvironment, ",") {
+			t.Fatalf("non-interactive environment = %#v", runner.environments[0])
 		}
 	})
 
-	t.Run("falls back to a regular runner and rejects a detached HEAD", func(t *testing.T) {
-		runner := &fakeRunner{results: []processResult{{stdout: ""}}}
+	t.Run("probes the reserved reference without resolving a checked-out branch", func(t *testing.T) {
+		runner := &fakeRunner{results: []processResult{{}}}
 		repository := &Repository{runner: runner, timeout: time.Second}
-		err := repository.CheckTransportAuthentication(context.Background(), identity)
-		assertProblemCode(t, err, problem.CodeGitCommandFailed)
-		if len(runner.calls) != 1 {
-			t.Fatalf("fallback authentication calls = %#v", runner.calls)
+		if err := repository.CheckTransportAuthentication(context.Background(), identity); err != nil {
+			t.Fatalf("CheckTransportAuthentication() error = %v", err)
 		}
+		if len(runner.calls) != 1 {
+			t.Fatalf("probe must issue exactly one Git call, got = %#v", runner.calls)
+		}
+		assertCall(
+			t,
+			runner.calls[0],
+			identity.Root,
+			"",
+			"push",
+			"--dry-run",
+			"--no-verify",
+			"--porcelain",
+			identity.Remote,
+			"HEAD:refs/git-governance/doctor-probe",
+		)
 	})
 
 	for _, testCase := range []struct {
@@ -258,17 +316,8 @@ func TestCheckTransportAuthenticationUsesNonInteractiveDryRunPush(t *testing.T) 
 		code    problem.Code
 	}{
 		{
-			name: "branch lookup failure",
-			results: []processResult{{
-				err:      errors.New("branch failed"),
-				exitCode: 1,
-			}},
-			code: problem.CodeGitCommandFailed,
-		},
-		{
 			name: "push authentication failure",
 			results: []processResult{
-				{stdout: "feature/ABC-123-add-export"},
 				{err: errors.New("authentication failed"), exitCode: 128},
 			},
 			code: problem.CodeGitCommandFailed,
@@ -276,7 +325,6 @@ func TestCheckTransportAuthenticationUsesNonInteractiveDryRunPush(t *testing.T) 
 		{
 			name: "push timeout",
 			results: []processResult{
-				{stdout: "feature/ABC-123-add-export"},
 				{err: context.DeadlineExceeded, exitCode: -1},
 			},
 			code: problem.CodeExternalCommandFailed,
@@ -415,6 +463,56 @@ func TestBranchStateOperations(t *testing.T) {
 	t.Run("malformed base count", func(t *testing.T) {
 		repository := &Repository{runner: &fakeRunner{results: []processResult{{stdout: "not-a-number"}}}, timeout: time.Second}
 		_, err := repository.HasMissingBaseCommits(context.Background(), testIdentity(), base)
+		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
+	})
+}
+
+func TestCountBranchAheadCommitsMeasuresTheBranchBaseDelta(t *testing.T) {
+	t.Parallel()
+
+	name, err := branch.ParseName("feature/ABC-123-add-export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	develop, _ := branch.ParseName("develop")
+	base, err := branch.NewTargetBase("origin", develop)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("null ahead", func(t *testing.T) {
+		runner := &fakeRunner{results: []processResult{{stdout: "0\n"}}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		actual, err := repository.CountBranchAheadCommits(context.Background(), testIdentity(), name, base)
+		if err != nil || actual != 0 {
+			t.Fatalf("CountBranchAheadCommits() = (%d, %v)", actual, err)
+		}
+		assertCall(t, runner.calls[0], "C:/repo", "", "rev-list", "--count", "origin/develop..feature/ABC-123-add-export")
+	})
+
+	t.Run("ahead commits", func(t *testing.T) {
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{stdout: "3\n"}}}, timeout: time.Second}
+		actual, err := repository.CountBranchAheadCommits(context.Background(), testIdentity(), name, base)
+		if err != nil || actual != 3 {
+			t.Fatalf("CountBranchAheadCommits() = (%d, %v)", actual, err)
+		}
+	})
+
+	t.Run("negative count", func(t *testing.T) {
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{stdout: "-5\n"}}}, timeout: time.Second}
+		_, err := repository.CountBranchAheadCommits(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
+	})
+
+	t.Run("comparison failure", func(t *testing.T) {
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{err: errors.New("unknown revision"), exitCode: 128}}}, timeout: time.Second}
+		_, err := repository.CountBranchAheadCommits(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
+	})
+
+	t.Run("malformed count", func(t *testing.T) {
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{stdout: "not-a-number"}}}, timeout: time.Second}
+		_, err := repository.CountBranchAheadCommits(context.Background(), testIdentity(), name, base)
 		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
 	})
 }
@@ -842,4 +940,299 @@ func assertProblemCode(t *testing.T, err error, expected problem.Code) {
 	if actual.Code != expected {
 		t.Fatalf("problem code = %q, want %q", actual.Code, expected)
 	}
+}
+
+func TestFastForwardBranch(t *testing.T) {
+	t.Parallel()
+
+	name, err := branch.ParseName("develop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := branch.NewTargetBase("origin", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRevision := strings.Repeat("a", 40)
+	baseRevision := strings.Repeat("b", 40)
+
+	t.Run("rejects a non remote-tracking base", func(t *testing.T) {
+		t.Parallel()
+		localBase, err := branch.NewLocalBase(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repository := &Repository{runner: &fakeRunner{}, timeout: time.Second}
+		_, err = repository.FastForwardBranch(context.Background(), testIdentity(), name, localBase)
+		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
+	})
+
+	t.Run("reports already current without mutating", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: localRevision + "\n"},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardAlreadyCurrent {
+			t.Fatalf("FastForwardBranch() = (%q, %v)", outcome, err)
+		}
+		if len(runner.calls) != 2 {
+			t.Fatalf("already current requires exactly two revision resolutions: %v", runner.calls)
+		}
+	})
+
+	t.Run("fast-forwards an ancestor local branch", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{},
+			{},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardUpdated {
+			t.Fatalf("FastForwardBranch() = (%q, %v)", outcome, err)
+		}
+		assertCall(t, runner.calls[2], "C:/repo", "", "merge-base", "--is-ancestor", localRevision, baseRevision)
+		assertCall(t, runner.calls[3], "C:/repo", "", "merge", "--ff-only", "origin/develop")
+	})
+
+	t.Run("reports a diverged branch without mutating", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{err: errors.New("not an ancestor"), exitCode: 1},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardDiverged {
+			t.Fatalf("FastForwardBranch() = (%q, %v)", outcome, err)
+		}
+		if len(runner.calls) != 3 {
+			t.Fatalf("a diverged branch must never merge: %v", runner.calls)
+		}
+	})
+
+	t.Run("propagates a local revision failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{err: errors.New("rev-parse failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a base revision failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{err: errors.New("rev-parse failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a fast-forward check failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{err: errors.New("merge-base failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a merge failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{},
+			{err: errors.New("merge failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranch(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+}
+
+func TestFastForwardBranchReference(t *testing.T) {
+	t.Parallel()
+
+	name, err := branch.ParseName("develop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := branch.NewTargetBase("origin", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRevision := strings.Repeat("a", 40)
+	baseRevision := strings.Repeat("b", 40)
+
+	t.Run("rejects a non remote-tracking base", func(t *testing.T) {
+		t.Parallel()
+		localBase, err := branch.NewLocalBase(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner := &fakeRunner{}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err = repository.FastForwardBranchReference(context.Background(), testIdentity(), name, localBase)
+		assertProblemCode(t, err, problem.CodeBranchBaseInvalid)
+		if len(runner.calls) != 0 {
+			t.Fatalf("an invalid base must stop before Git calls: %v", runner.calls)
+		}
+	})
+
+	t.Run("reports already current without mutating", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: localRevision + "\n"},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardAlreadyCurrent {
+			t.Fatalf("FastForwardBranchReference() = (%q, %v)", outcome, err)
+		}
+		if len(runner.calls) != 2 {
+			t.Fatalf("already current requires exactly two revision resolutions: %v", runner.calls)
+		}
+	})
+
+	t.Run("fast-forwards an ancestor local branch reference with a pinned update", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{},
+			{},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardUpdated {
+			t.Fatalf("FastForwardBranchReference() = (%q, %v)", outcome, err)
+		}
+		assertCall(t, runner.calls[2], "C:/repo", "", "merge-base", "--is-ancestor", localRevision, baseRevision)
+		assertCall(t, runner.calls[3], "C:/repo", "", "update-ref", "refs/heads/develop", baseRevision, localRevision)
+	})
+
+	t.Run("reports a diverged branch reference without mutating", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{err: errors.New("not an ancestor"), exitCode: 1},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		outcome, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		if err != nil || outcome != port.FastForwardDiverged {
+			t.Fatalf("FastForwardBranchReference() = (%q, %v)", outcome, err)
+		}
+		if len(runner.calls) != 3 {
+			t.Fatalf("a diverged branch reference must never update the ref: %v", runner.calls)
+		}
+	})
+
+	t.Run("propagates a local revision failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{err: errors.New("rev-parse failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a base revision failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{err: errors.New("rev-parse failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a fast-forward check failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{err: errors.New("merge-base failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("propagates a reference update failure", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{
+			{stdout: localRevision + "\n"},
+			{stdout: baseRevision + "\n"},
+			{},
+			{err: errors.New("update-ref failed"), exitCode: 128},
+		}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		_, err := repository.FastForwardBranchReference(context.Background(), testIdentity(), name, base)
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+}
+
+func TestLocalBranches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("enumerates canonical local branches in deterministic order", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeRunner{results: []processResult{{
+			stdout: strings.Join([]string{
+				"refs/heads/main",
+				"refs/heads/noncanonical-local-branch",
+				"refs/heads/develop",
+				"refs/heads/feature/ABC-123-add-export",
+				"refs/heads/develop",
+				"refs/heads/scratch/ABC-123-experiment",
+			}, "\n") + "\n",
+		}}}
+		repository := &Repository{runner: runner, timeout: time.Second}
+		actual, err := repository.LocalBranches(context.Background(), testIdentity())
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, 0, len(actual))
+		for _, name := range actual {
+			names = append(names, name.String())
+		}
+		if strings.Join(names, ",") != "develop,feature/ABC-123-add-export,main,scratch/ABC-123-experiment" {
+			t.Fatalf("LocalBranches() = %v", names)
+		}
+		assertCall(t, runner.calls[0], "C:/repo", "", "for-each-ref", "--format=%(refname)", "refs/heads")
+	})
+
+	t.Run("classifies a listing failure", func(t *testing.T) {
+		t.Parallel()
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{err: errors.New("for-each-ref failed"), exitCode: 128}}}, timeout: time.Second}
+		_, err := repository.LocalBranches(context.Background(), testIdentity())
+		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("an empty repository has no local branches", func(t *testing.T) {
+		t.Parallel()
+		repository := &Repository{runner: &fakeRunner{results: []processResult{{}}}, timeout: time.Second}
+		actual, err := repository.LocalBranches(context.Background(), testIdentity())
+		if err != nil || len(actual) != 0 {
+			t.Fatalf("LocalBranches() = (%v, %v)", actual, err)
+		}
+	})
 }

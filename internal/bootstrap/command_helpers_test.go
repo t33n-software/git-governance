@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	commitapp "github.com/CyberT33N/git-governance/internal/application/commit"
-	"github.com/CyberT33N/git-governance/internal/application/policy"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
 	"github.com/spf13/cobra"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	commitapp "github.com/t33n-software/git-governance/internal/application/commit"
+	"github.com/t33n-software/git-governance/internal/application/policy"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func TestCommandHelpersValidateOptions(t *testing.T) {
@@ -68,15 +68,6 @@ func TestCommandHelpersValidateOptions(t *testing.T) {
 			inputTerminal:  true,
 			outputTerminal: true,
 			field:          "color",
-		},
-		{
-			name: "rejects an unknown pull request provider",
-			configure: func(options *appOptions) {
-				options.pullRequestProvider = "gitlab"
-			},
-			inputTerminal:  true,
-			outputTerminal: true,
-			field:          "pull-request-provider",
 		},
 		{
 			name: "rejects a zero timeout",
@@ -581,50 +572,72 @@ func TestCommandHelpersResolveScratchMergeMessage(t *testing.T) {
 
 	message, err := application.resolveScratchMergeMessage(
 		context.Background(),
-		"feat(ABC-123): add export",
-		"",
-		"",
+		port.RepositoryIdentity{},
 		target,
+		"feat",
+		"add export",
+		"## Motivation\n\nDocuments the discarded experiment paths.",
+		false,
+		"",
+		nil,
 	)
 	if err != nil || message.Header().String() != "feat(ABC-123): add export" {
 		t.Fatalf("resolveScratchMergeMessage() = (%q, %v)", message.String(), err)
 	}
+	if message.Body() == "" {
+		t.Fatal("resolveScratchMergeMessage() accepted a missing body")
+	}
 
 	_, err = application.resolveScratchMergeMessage(
 		context.Background(),
-		"not a Conventional Commit",
-		"",
-		"",
+		port.RepositoryIdentity{},
 		target,
+		"feat",
+		"add export",
+		"",
+		false,
+		"",
+		nil,
 	)
-	assertCommandHelperProblem(t, err, problem.CodeCommitHeaderInvalid, problem.CategoryGovernance, "commit header")
+	assertCommandHelperProblem(t, err, problem.CodeCommitBodyRequired, problem.CategoryGovernance, "commit body")
 
 	_, err = application.resolveScratchMergeMessage(
 		context.Background(),
-		"feat(ABC-124): wrong ticket",
-		"",
-		"",
+		port.RepositoryIdentity{},
 		target,
+		"feat",
+		"feat(ABC-123): add export",
+		"## Motivation\n\nDocuments the discarded experiment paths.",
+		false,
+		"",
+		nil,
 	)
-	assertCommandHelperProblem(t, err, problem.CodeCommitTicketMismatch, problem.CategoryGovernance, "squash commit ticket")
+	assertCommandHelperProblem(t, err, problem.CodeCommitDescriptionInvalid, problem.CategoryGovernance, "commit subject")
 
 	options := newCommandHelperOptions()
 	options.interactive = "never"
 	_, err = newCommandHelperApplication(options, nil, false, false).resolveScratchMergeMessage(
 		context.Background(),
-		"",
-		"",
-		"",
+		port.RepositoryIdentity{},
 		target,
+		"",
+		"",
+		"",
+		false,
+		"",
+		nil,
 	)
 	assertCommandHelperProblem(t, err, problem.CodeInvalidInput, problem.CategoryUsage, "commit family")
 
 	prompt := &commandHelperPrompt{
 		selects: []commandHelperStringReply{{value: "feat"}},
-		inputs:  []commandHelperStringReply{{value: "add export"}},
+		inputs: []commandHelperStringReply{
+			{value: "add export"},
+			{value: "## Motivation\n\nDocuments the discarded experiment paths."},
+		},
 	}
 	interactive := newCommandHelperApplication(newCommandHelperOptions(), prompt, true, true)
-	message, err = interactive.resolveScratchMergeMessage(context.Background(), "", "", "", target)
+	message, err = interactive.resolveScratchMergeMessage(context.Background(), port.RepositoryIdentity{}, target, "", "", "", false, "", nil)
 	if err != nil || message.Header().String() != "feat(ABC-123): add export" {
 		t.Fatalf("interactive resolveScratchMergeMessage() = (%q, %v)", message.String(), err)
 	}
@@ -633,10 +646,11 @@ func TestCommandHelpersResolveScratchMergeMessage(t *testing.T) {
 		len(prompt.selectRequests[0].Options) != len(commitapp.Families()) ||
 		!strings.Contains(prompt.selectRequests[0].Description, target.String()) ||
 		!strings.Contains(prompt.selectRequests[0].Description, "ABC-123") ||
-		len(prompt.inputRequests) != 1 ||
+		len(prompt.inputRequests) != 2 ||
 		prompt.inputRequests[0].Label != "Squash commit description" ||
 		!strings.Contains(prompt.inputRequests[0].Description, target.String()) ||
-		!strings.Contains(prompt.inputRequests[0].Description, "ABC-123") {
+		!strings.Contains(prompt.inputRequests[0].Description, "ABC-123") ||
+		prompt.inputRequests[1].Label != "Commit body" {
 		t.Fatalf("scratch message prompts = selects:%#v inputs:%#v", prompt.selectRequests, prompt.inputRequests)
 	}
 }
@@ -889,7 +903,7 @@ func TestCommandHelpersCurrentOrSpecifiedAndReadCommitMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("reads inline and bounded file message input safely", func(t *testing.T) {
+	t.Run("reads the bounded file message input safely", func(t *testing.T) {
 		tempDir := t.TempDir()
 		messagePath := filepath.Join(tempDir, "message.txt")
 		message := "feat(ABC-123): add export\n"
@@ -897,40 +911,130 @@ func TestCommandHelpersCurrentOrSpecifiedAndReadCommitMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		actual, err := readCommitMessage(filepath.Join(tempDir, "missing.txt"), "feat(ABC-123): inline")
-		if err != nil || actual != "feat(ABC-123): inline" {
-			t.Fatalf("inline readCommitMessage() = (%q, %v)", actual, err)
-		}
-
-		actual, err = readCommitMessage(messagePath, "")
+		actual, err := readCommitMessage(messagePath)
 		if err != nil || actual != message {
 			t.Fatalf("file readCommitMessage() = (%q, %v)", actual, err)
 		}
 
-		_, err = readCommitMessage("", "")
+		_, err = readCommitMessage("")
 		assertCommandHelperProblem(t, err, problem.CodeInvalidInput, problem.CategoryUsage, "commit message")
 
 		missingPath := filepath.Join(tempDir, "missing.txt")
-		_, err = readCommitMessage(missingPath, "")
+		_, err = readCommitMessage(missingPath)
 		assertCommandHelperProblem(t, err, problem.CodeConfigurationUnavailable, problem.CategoryUsage, "message file")
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("missing message error = %v, want not exist", err)
 		}
 
 		oversizedPath := filepath.Join(tempDir, "oversized.txt")
-		if err := os.WriteFile(oversizedPath, bytes.Repeat([]byte("x"), maxCommitMessageBytes+1), 0o600); err != nil {
+		if err := os.WriteFile(oversizedPath, bytes.Repeat([]byte("x"), maxMessageFileBytes+1), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err = readCommitMessage(oversizedPath, "")
+		_, err = readCommitMessage(oversizedPath)
 		assertCommandHelperProblem(t, err, problem.CodeCommitHeaderInvalid, problem.CategoryUsage, "message file")
 
 		directoryPath := filepath.Join(tempDir, "message-directory")
 		if err := os.Mkdir(directoryPath, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		_, err = readCommitMessage(directoryPath, "")
+		_, err = readCommitMessage(directoryPath)
 		assertCommandHelperProblem(t, err, problem.CodeConfigurationUnavailable, problem.CategoryUsage, "message file")
 	})
+}
+
+// commandHelperPausedGit adds the paused-rebase inspection capability to the
+// command-helper fake so the resume branch derivation is testable directly.
+type commandHelperPausedGit struct {
+	*commandHelperGit
+
+	paused      branch.BranchName
+	pausedFound bool
+	pausedErr   error
+}
+
+func (git *commandHelperPausedGit) PausedRebaseBranch(
+	context.Context,
+	port.RepositoryIdentity,
+) (branch.BranchName, bool, error) {
+	return git.paused, git.pausedFound, git.pausedErr
+}
+
+func TestCommandHelpersResumeBranch(t *testing.T) {
+	repository := port.RepositoryIdentity{Root: "C:/found", Remote: "origin"}
+	checkedOut, err := branch.ParseName("feature/ABC-123-add-export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived, err := branch.ParseName("fix/ABC-123-correct-export")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("without the capability falls back to the checked-out branch", func(t *testing.T) {
+		actual, err := resumeBranch(
+			context.Background(),
+			services{git: newCommandHelperGit(t, checkedOut.String())},
+			repository,
+		)
+		if err != nil || actual.String() != checkedOut.String() {
+			t.Fatalf("resumeBranch() = (%q, %v)", actual.String(), err)
+		}
+	})
+
+	t.Run("derives the branch from the paused rebase state", func(t *testing.T) {
+		actual, err := resumeBranch(
+			context.Background(),
+			services{git: &commandHelperPausedGit{
+				commandHelperGit: newCommandHelperGit(t, checkedOut.String()),
+				paused:           derived,
+				pausedFound:      true,
+			}},
+			repository,
+		)
+		if err != nil || actual.String() != derived.String() {
+			t.Fatalf("resumeBranch() = (%q, %v)", actual.String(), err)
+		}
+	})
+
+	t.Run("without a paused rebase falls back to the checked-out branch", func(t *testing.T) {
+		actual, err := resumeBranch(
+			context.Background(),
+			services{git: &commandHelperPausedGit{
+				commandHelperGit: newCommandHelperGit(t, checkedOut.String()),
+			}},
+			repository,
+		)
+		if err != nil || actual.String() != checkedOut.String() {
+			t.Fatalf("resumeBranch() = (%q, %v)", actual.String(), err)
+		}
+	})
+
+	t.Run("propagates a paused-state inspection failure", func(t *testing.T) {
+		stateErr := errors.New("paused state unavailable")
+		_, err := resumeBranch(
+			context.Background(),
+			services{git: &commandHelperPausedGit{
+				commandHelperGit: newCommandHelperGit(t, checkedOut.String()),
+				pausedErr:        stateErr,
+			}},
+			repository,
+		)
+		if !errors.Is(err, stateErr) {
+			t.Fatalf("resumeBranch() error = %v, want %v", err, stateErr)
+		}
+	})
+}
+
+// writeMessageFile writes one absolute-path message file for the file-based
+// transport invocations: the file-based flags resolve the content from an
+// existing plain UTF-8 file instead of an inline string.
+func writeMessageFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "message.txt")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func newCommandHelperOptions() *appOptions {

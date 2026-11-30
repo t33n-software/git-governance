@@ -1,16 +1,21 @@
 // Package port contains outbound contracts owned by the application layer.
 // Adapters implement these contracts; domain packages never import them.
+//
+// The contracts are organized by bounded surface in sibling files: hooks.go
+// (birth and operation-state capabilities), worktrees.go (worktree and
+// branch inventory), policy.go (policy, preferences, and prompt surfaces),
+// quality.go (quality gates and revision evidence), release.go (reports,
+// hotfix records, and pull-request publication), and hosting.go (provider
+// lifecycle, protected lines, and app permissions).
 package port
 
 import (
 	"context"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/hotfix"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 // RepositoryIdentity identifies the local repository and its selected remote.
@@ -72,407 +77,57 @@ type GitRepository interface {
 	) (PushUpdateInspection, error)
 }
 
+// OperationTimeoutScoper is an optional capability for adapters that can scope
+// the per-process timeout of the returned Git surface. The governed repository
+// birth derives its mutation budget from the proven preflight corpus size;
+// this capability applies that budget to the genesis mutation without widening
+// the shared GitRepository contract for adapters and test fakes that never
+// scope a timeout.
+type OperationTimeoutScoper interface {
+	WithOperationTimeout(timeout time.Duration) GitRepository
+}
+
 // GitTransportAuthenticator is an optional diagnostic capability. It verifies
-// that the configured Git transport can perform a non-interactive dry-run push
-// without mutating remote references.
+// that the configured Git transport can authenticate and authorize a
+// non-interactive dry-run creation of the reserved probe reference without
+// mutating remote references. The probe binds only to transport
+// authentication and write authorization — never to the checked-out branch,
+// its freshness, or the checkout shape; the behavioral contract is documented
+// in docs/usage/diagnostics.md.
 type GitTransportAuthenticator interface {
 	CheckTransportAuthentication(context.Context, RepositoryIdentity) error
 }
 
-// CherryPickContinuator is consumed only by workflows that must resume a
-// user-resolved cherry-pick. Keeping it separate avoids forcing unrelated Git
-// adapters and test fakes to implement a mutation they never invoke.
-type CherryPickContinuator interface {
-	ContinueCherryPick(ctx context.Context, repository RepositoryIdentity) error
+// CommitsBehindBaseCounter is an optional diagnostic capability. It counts the
+// commits the checked-out HEAD lacks from one remote-tracking base. The
+// doctor shared-line freshness check derives its read-only behind indicator
+// from this count; the count never gates a governed mutation.
+type CommitsBehindBaseCounter interface {
+	CountCommitsBehindBase(ctx context.Context, repository RepositoryIdentity, base branch.TargetBase) (int, error)
 }
 
-// MergeContinuator is consumed only by workflows that resume a manually
-// resolved merge. Keeping it optional preserves the narrow GitRepository
-// contract for workflows that never continue merge state.
-type MergeContinuator interface {
-	ContinueMerge(ctx context.Context, repository RepositoryIdentity) error
+// SigningConfiguration carries the effective commit-signing facts of one
+// repository context. It never carries key material, only references and
+// readiness facts.
+type SigningConfiguration struct {
+	SigningEnabled         bool
+	Format                 string
+	SigningKey             string
+	SigningKeyReadable     bool
+	UserName               string
+	UserEmail              string
+	SignProgram            string
+	AllowedSignersFile     string
+	AllowedSignersReadable bool
+	LaneInjection          bool
+	InjectedSigningKeys    []string
 }
 
-// ActiveMergeTargetInspector verifies that an in-progress merge still targets
-// the fetched remote-tracking base that the workflow is allowed to integrate.
-type ActiveMergeTargetInspector interface {
-	ActiveMergeTargetMatches(ctx context.Context, repository RepositoryIdentity, target branch.TargetBase) (bool, error)
-}
-
-// ReconciliationMergeInspector verifies that the checked-out resolution
-// candidate is the exact merge of a delivered release ref and a pinned develop
-// ref before a privileged controller publishes it.
-type ReconciliationMergeInspector interface {
-	ResolveReconciliationBases(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		release branch.TargetBase,
-		develop branch.TargetBase,
-	) (releaseRevision string, developRevision string, err error)
-	HeadIsMergeOf(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		release branch.TargetBase,
-		develop branch.TargetBase,
-	) (bool, error)
-}
-
-// KeyPolicy validates a syntactically valid key against the active local
-// policy. The first implementation only checks syntax; a bundle adapter can
-// add repository authorization later.
-type KeyPolicy interface {
-	ValidateKey(ctx context.Context, repository RepositoryIdentity, key ticket.Key) error
-}
-
-// PolicyStatus describes the active local policy mode without exposing policy
-// implementation details to diagnostics consumers.
-type PolicyStatus struct {
-	Mode          string
-	BundlePresent bool
-	BundleFresh   bool
-	Detail        string
-}
-
-// PolicyInspector reports read-only status for the active policy adapter.
-type PolicyInspector interface {
-	Status(ctx context.Context, repository RepositoryIdentity) (PolicyStatus, error)
-}
-
-// ToolInspector performs bounded read-only diagnostics for external tools and
-// repository-local configuration files.
-type ToolInspector interface {
-	Platform() (operatingSystem string, architecture string)
-	Version(ctx context.Context, executable string) (string, error)
-	FileExists(path string) (bool, error)
-}
-
-// Preferences are user-scoped UX preferences, never organizational policy or
-// secrets.
-type Preferences struct {
-	SchemaVersion int
-	KnownKeys     []ticket.Key
-	DefaultKey    *ticket.Key
-	Accessible    bool
-}
-
-// PreferencesStore persists user-scoped preferences.
-type PreferencesStore interface {
-	Load(ctx context.Context) (Preferences, error)
-	Save(ctx context.Context, preferences Preferences) error
-}
-
-// Prompt is the inbound interactive terminal boundary.
-type Prompt interface {
-	Input(ctx context.Context, request InputRequest) (string, error)
-	Select(ctx context.Context, request SelectRequest) (string, error)
-	Confirm(ctx context.Context, request ConfirmRequest) (bool, error)
-}
-
-// InputValidator validates one interactive input candidate. It returns an
-// error that the terminal adapter can render before asking again.
-type InputValidator func(string) error
-
-// InputRequest describes an explanatory text input.
-type InputRequest struct {
-	Label       string
-	Description string
-	Default     string
-	Required    bool
-	Validate    InputValidator
-	Sensitive   bool
-}
-
-// SelectRequest describes an explanatory single-value choice.
-type SelectRequest struct {
-	Label       string
-	Description string
-	Options     []SelectOption
-	Default     string
-}
-
-// SelectOption is a stable machine value and a human-facing explanation.
-type SelectOption struct {
-	Value       string
-	Label       string
-	Description string
-}
-
-// ConfirmRequest describes a consequential action requiring explicit consent.
-type ConfirmRequest struct {
-	Label       string
-	Description string
-	Default     bool
-}
-
-// Report is the delivery-neutral result of a use case.
-type Report struct {
-	Operation string
-	Summary   string
-	Fields    map[string]string
-	Data      any
-	Problem   *problem.Problem
-}
-
-// Reporter renders application results as human or machine output.
-type Reporter interface {
-	Report(ctx context.Context, result Report) error
-}
-
-// QualityStatus classifies whether repository-local quality gates were
-// configured and successfully executed.
-type QualityStatus string
-
-const (
-	QualityUnconfigured QualityStatus = "unconfigured"
-	QualitySkipped      QualityStatus = "skipped"
-	QualityPassed       QualityStatus = "passed"
-)
-
-// QualityGateResult records one successfully completed configured gate without
-// exposing its process output, which may contain sensitive project data.
-type QualityGateResult struct {
-	Name string
-}
-
-// QualityResult reports the actual quality-gate outcome. An unconfigured
-// repository is not reported as a passed suite.
-type QualityResult struct {
-	Status QualityStatus
-	Detail string
-	Gates  []QualityGateResult
-}
-
-// QualityRequest identifies the branch families relevant to one
-// publication-affecting operation. The runner evaluates each configured gate
-// once against this complete set, so a multi-ref push cannot duplicate work.
-type QualityRequest struct {
-	Families []branch.Family
-}
-
-// QualityRunner runs repository-defined local quality gates before a
-// publication-affecting operation.
-type QualityRunner interface {
-	Run(ctx context.Context, repository RepositoryIdentity, request QualityRequest) (QualityResult, error)
-}
-
-// QualityFingerprint binds a successful quality run to the configuration and
-// toolchain that selected its gates. It contains no process output or secrets.
-type QualityFingerprint struct {
-	ConfigurationDigest string
-	Gates               []string
-	Toolchain           string
-}
-
-// QualityEvidenceRunner executes configured quality gates and returns the
-// matching fingerprint from the same configuration snapshot.
-type QualityEvidenceRunner interface {
-	QualityRunner
-	RunWithFingerprint(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		request QualityRequest,
-	) (QualityResult, QualityFingerprint, error)
-	Fingerprint(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		request QualityRequest,
-	) (QualityFingerprint, error)
-}
-
-// FinalQualityEvidenceUpdate identifies one exact branch update covered by a
-// local final-quality result. BaseRevision is empty only when no target base
-// applies, such as a private scratch branch.
-type FinalQualityEvidenceUpdate struct {
-	LocalRef      string
-	LocalObjectID string
-	RemoteRef     string
-	Branch        string
-	Base          string
-	BaseRevision  string
-}
-
-// FinalQualityEvidence is local Git metadata used only to deduplicate an
-// identical quality run for an outgoing publish candidate. It is never a
-// server-side approval or authorization artifact.
-type FinalQualityEvidence struct {
-	SchemaVersion       int
-	Remote              string
-	ConfigurationDigest string
-	Gates               []string
-	Toolchain           string
-	WorktreeClean       bool
-	CreatedAt           time.Time
-	Updates             []FinalQualityEvidenceUpdate
-}
-
-// FinalQualityEvidenceStore persists a short-lived final-quality record in
-// repository-local Git metadata rather than in the working tree.
-type FinalQualityEvidenceStore interface {
-	LoadFinalQualityEvidence(
-		ctx context.Context,
-		repository RepositoryIdentity,
-	) (FinalQualityEvidence, bool, error)
-	StoreFinalQualityEvidence(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		evidence FinalQualityEvidence,
-	) error
-}
-
-// RevisionResolver resolves a ref to the exact commit object used for
-// revision-bound local quality evidence.
-type RevisionResolver interface {
-	ResolveRevision(ctx context.Context, repository RepositoryIdentity, revision string) (string, error)
-}
-
-// HotfixReleaseRecordStore loads a reviewed hotfix release record from the
-// repository without allowing callers to escape its controlled record area.
-type HotfixReleaseRecordStore interface {
-	LoadHotfixReleaseRecord(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		id ticket.ID,
-		location string,
-	) (hotfix.ReleaseRecord, error)
-}
-
-// HotfixManifestProgress records one in-progress ordered propagation in
-// repository-local Git metadata. It is not a reviewed release record and
-// never grants publication authority.
-type HotfixManifestProgress struct {
-	Branch   branch.BranchName
-	Source   branch.BranchName
-	Target   branch.BranchName
-	Manifest []string
-	Next     int
-}
-
-// HotfixManifestProgressStore persists the local state needed to continue an
-// explicitly user-resolved ordered cherry-pick without guessing its position.
-type HotfixManifestProgressStore interface {
-	LoadHotfixManifestProgress(
-		ctx context.Context,
-		repository RepositoryIdentity,
-	) (HotfixManifestProgress, bool, error)
-	StoreHotfixManifestProgress(
-		ctx context.Context,
-		repository RepositoryIdentity,
-		progress HotfixManifestProgress,
-	) error
-	ClearHotfixManifestProgress(
-		ctx context.Context,
-		repository RepositoryIdentity,
-	) error
-}
-
-// PullRequest describes a provider-neutral pull request intent.
-type PullRequest struct {
-	Source branch.BranchName
-	Target branch.BranchName
-	Ticket ticket.ID
-	Title  string
-	Draft  bool
-}
-
-// PullRequestPublication carries provider-neutral pull-request intent together
-// with the selected Git remote needed by a hosting adapter. RemoteURL is never
-// included in the CLI result contract.
-type PullRequestPublication struct {
-	Repository  RepositoryIdentity
-	RemoteURL   string
-	PullRequest PullRequest
-}
-
-// PublishedPullRequest represents an optional provider-specific result.
-type PublishedPullRequest struct {
-	URL string
-}
-
-// PullRequestPublisher is optional: the product always emits provider-neutral
-// pull-request data and publishes it only through an explicitly configured host.
-type PullRequestPublisher interface {
-	Publish(ctx context.Context, publication PullRequestPublication) (PublishedPullRequest, error)
-}
-
-// PullRequestPublisherPreflight is an optional capability for adapters that
-// can validate credentials and routing before a Git branch is pushed.
-type PullRequestPublisherPreflight interface {
-	Validate(ctx context.Context, publication PullRequestPublication) error
-}
-
-// SharedLineDispatchRequest describes a provider-owned request to create a
-// protected release or support line. The application never directly pushes a
-// shared line.
-type SharedLineDispatchRequest struct {
-	Repository RepositoryIdentity
-	RemoteURL  string
-	Workflow   string
-	Ref        string
-	Inputs     map[string]string
-	Branch     branch.BranchName
-}
-
-// SharedLineDispatchResult records the completed provider workflow and the
-// protected line it created.
-type SharedLineDispatchResult struct {
-	WorkflowRunURL string
-	Branch         branch.BranchName
-}
-
-// ReleaseReconciliationRequest identifies one released line that must be
-// checked against the integration line before a conditional backmerge.
-type ReleaseReconciliationRequest struct {
-	Repository RepositoryIdentity
-	RemoteURL  string
-	Release    branch.BranchName
-}
-
-// ReleaseReconciliationEvidence proves the causal release-delivery gates and
-// reports whether a release-only effective delta remains for develop.
-type ReleaseReconciliationEvidence struct {
-	PromotionPullRequestURL string
-	PromotionMergeCommit    string
-	Tag                     string
-	ReleaseURL              string
-	EffectiveDelta          bool
-}
-
-// ReleaseLifecycleProvider is an optional hosting capability. It dispatches
-// protected-line creation and verifies the delivery evidence required before a
-// release-to-develop reconciliation can create a pull request.
-type ReleaseLifecycleProvider interface {
-	DispatchSharedLine(ctx context.Context, request SharedLineDispatchRequest) (SharedLineDispatchResult, error)
-	VerifyReleaseReconciliation(ctx context.Context, request ReleaseReconciliationRequest) (ReleaseReconciliationEvidence, error)
-}
-
-// MainHotfixDeliveryRequest binds a reviewed record to its repository before a
-// production hotfix controller can create or verify a patch delivery.
-type MainHotfixDeliveryRequest struct {
-	Repository RepositoryIdentity
-	RemoteURL  string
-	Record     hotfix.ReleaseRecord
-}
-
-// MainHotfixMergeEvidence proves the exact same-repository hotfix pull
-// request and merge that a delivery controller may tag.
-type MainHotfixMergeEvidence struct {
-	PullRequestURL string
-	MergeCommit    string
-	Tag            string
-}
-
-// MainHotfixDeliveryEvidence adds the published release and successful
-// artifact workflow that bind the patch delivery evidence to the merge.
-type MainHotfixDeliveryEvidence struct {
-	MainHotfixMergeEvidence
-	ReleaseURL     string
-	WorkflowRunURL string
-}
-
-// MainHotfixLifecycleProvider verifies provider-owned facts for a main hotfix
-// before immutable tagging and after artifact delivery. It is intentionally a
-// read-only contract; the trusted workflow owns tag creation and dispatch.
-type MainHotfixLifecycleProvider interface {
-	VerifyMainHotfixMerge(ctx context.Context, request MainHotfixDeliveryRequest) (MainHotfixMergeEvidence, error)
-	VerifyMainHotfixDelivery(ctx context.Context, request MainHotfixDeliveryRequest) (MainHotfixDeliveryEvidence, error)
+// GitSigningInspector is an optional diagnostic capability. It reads the
+// effective commit-signing configuration and proves signing capability through
+// a non-mutating canary signature that is verified against the configured
+// allowed-signers surface.
+type GitSigningInspector interface {
+	SigningConfiguration(ctx context.Context, repository RepositoryIdentity) (SigningConfiguration, error)
+	ProveSigningCapability(ctx context.Context, repository RepositoryIdentity, configuration SigningConfiguration) error
 }

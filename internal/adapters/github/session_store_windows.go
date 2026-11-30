@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -17,7 +18,7 @@ import (
 )
 
 const (
-	sessionStoreSchemaVersion = 1
+	sessionStoreSchemaVersion = 2
 	dpapiEntropy              = "git-governance/github-app-session-store/v1"
 )
 
@@ -43,9 +44,19 @@ var (
 )
 
 type sessionDocument struct {
-	SchemaVersion int                `json:"schemaVersion"`
-	ActiveByHost  map[string]string  `json:"activeByHost"`
-	Sessions      map[string]Session `json:"sessions"`
+	SchemaVersion int `json:"schemaVersion"`
+	// ActiveScopeByHost maps a normalized host to the scope key of the most
+	// recently used session. It is a recency pointer for status, logout, and
+	// discovery ordering, never the publication selection path.
+	ActiveScopeByHost map[string]string `json:"activeScopeByHost,omitempty"`
+	ActiveByScope     map[string]string `json:"activeByScope,omitempty"`
+	// ScopeByRepository maps a canonical repository identity to the client
+	// IDs of the session scopes bound to it — one per GitHub App class.
+	// Capability-scoped credential resolution probes these bindings; a
+	// document of the prior single-binding schema is rejected fail-closed by
+	// the schema version gate.
+	ScopeByRepository map[string][]string `json:"scopeByRepository,omitempty"`
+	Sessions          map[string]Session  `json:"sessions"`
 }
 
 type dpapiSessionStore struct {
@@ -64,7 +75,7 @@ func newDPAPISessionStore(path string) *dpapiSessionStore {
 	}
 }
 
-func (store *dpapiSessionStore) LoadActive(ctx context.Context, host string) (Session, error) {
+func (store *dpapiSessionStore) LoadActive(ctx context.Context, host, clientID string) (Session, error) {
 	if err := contextFailure(ctx); err != nil {
 		return Session{}, err
 	}
@@ -72,15 +83,142 @@ func (store *dpapiSessionStore) LoadActive(ctx context.Context, host string) (Se
 	if err != nil {
 		return Session{}, err
 	}
-	account, found := document.ActiveByHost[normalizeHost(host)]
+	return loadScopedSession(document, host, clientID)
+}
+
+func (store *dpapiSessionStore) LoadActiveForHost(ctx context.Context, host string) (Session, error) {
+	if err := contextFailure(ctx); err != nil {
+		return Session{}, err
+	}
+	document, err := store.load()
+	if err != nil {
+		return Session{}, err
+	}
+	scope, found := document.ActiveScopeByHost[normalizeHost(host)]
+	if !found || strings.TrimSpace(scope) == "" {
+		return Session{}, errSessionNotFound
+	}
+	clientID, found := strings.CutPrefix(scope, normalizeHost(host)+"\x00")
+	if !found || strings.TrimSpace(clientID) == "" {
+		return Session{}, errors.New("protected GitHub App session host pointer is inconsistent")
+	}
+	return loadScopedSession(document, host, clientID)
+}
+
+func loadScopedSession(document sessionDocument, host, clientID string) (Session, error) {
+	scope := sessionScopeKey(host, clientID)
+	account, found := document.ActiveByScope[scope]
 	if !found || strings.TrimSpace(account) == "" {
 		return Session{}, errSessionNotFound
 	}
-	session, found := document.Sessions[sessionKey(host, account)]
+	session, found := document.Sessions[sessionKey(host, account, clientID)]
 	if !found {
 		return Session{}, errors.New("protected GitHub App session index is inconsistent")
 	}
+	if err := validateStoredSession(session); err != nil {
+		return Session{}, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(session.Host), strings.TrimSpace(host)) ||
+		strings.TrimSpace(session.ClientID) != strings.TrimSpace(clientID) {
+		return Session{}, errors.New("protected GitHub App session scope is inconsistent")
+	}
 	return session, nil
+}
+
+// ListForRepository returns every session bound to the canonical repository
+// identity in deterministic client-ID order. Bindings whose session was
+// removed are skipped so a partially maintained binding cannot lock out
+// capability-scoped selection; an empty result sends the caller to discovery.
+func (store *dpapiSessionStore) ListForRepository(
+	ctx context.Context,
+	host, owner, repository string,
+) ([]Session, error) {
+	if err := contextFailure(ctx); err != nil {
+		return nil, err
+	}
+	document, err := store.load()
+	if err != nil {
+		return nil, err
+	}
+	bound := document.ScopeByRepository[repositoryScopeKey(host, owner, repository)]
+	clientIDs := append([]string(nil), bound...)
+	sort.Strings(clientIDs)
+	sessions := make([]Session, 0, len(clientIDs))
+	for _, clientID := range clientIDs {
+		session, err := loadScopedSession(document, host, clientID)
+		if errors.Is(err, errSessionNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions, nil
+}
+
+// ListForHost returns every active session scope stored for the host in
+// deterministic scope order.
+func (store *dpapiSessionStore) ListForHost(ctx context.Context, host string) ([]Session, error) {
+	if err := contextFailure(ctx); err != nil {
+		return nil, err
+	}
+	document, err := store.load()
+	if err != nil {
+		return nil, err
+	}
+	prefix := normalizeHost(host) + "\x00"
+	scopes := make([]string, 0, len(document.ActiveByScope))
+	for scope := range document.ActiveByScope {
+		if strings.HasPrefix(scope, prefix) {
+			scopes = append(scopes, scope)
+		}
+	}
+	sort.Strings(scopes)
+	sessions := make([]Session, 0, len(scopes))
+	for _, scope := range scopes {
+		account := document.ActiveByScope[scope]
+		clientID := strings.TrimPrefix(scope, prefix)
+		session, found := document.Sessions[sessionKey(host, account, clientID)]
+		if !found {
+			return nil, errors.New("protected GitHub App session index is inconsistent")
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions, nil
+}
+
+// BindRepository upserts the binding of the canonical repository identity to
+// the session scope of the given client ID. Several sessions may be bound to
+// one repository — one per GitHub App class — so a login with a different app
+// adds a binding instead of moving the existing one. Binding an unknown scope
+// fails closed.
+func (store *dpapiSessionStore) BindRepository(
+	ctx context.Context,
+	host, owner, repository, clientID string,
+) error {
+	if err := contextFailure(ctx); err != nil {
+		return err
+	}
+	clientID = strings.TrimSpace(clientID)
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repository) == "" || clientID == "" {
+		return errors.New("protected GitHub App repository binding is incomplete")
+	}
+	document, err := store.load()
+	if err != nil {
+		return err
+	}
+	if _, found := document.ActiveByScope[sessionScopeKey(host, clientID)]; !found {
+		return errors.New("protected GitHub App repository binding references an unknown session scope")
+	}
+	key := repositoryScopeKey(host, owner, repository)
+	for _, bound := range document.ScopeByRepository[key] {
+		if bound == clientID {
+			return nil
+		}
+	}
+	document.ScopeByRepository[key] = append(document.ScopeByRepository[key], clientID)
+	return store.save(document)
 }
 
 func (store *dpapiSessionStore) SaveActive(ctx context.Context, session Session) error {
@@ -94,12 +232,18 @@ func (store *dpapiSessionStore) SaveActive(ctx context.Context, session Session)
 	if err != nil {
 		return err
 	}
-	document.Sessions[sessionKey(session.Host, session.Account)] = session
-	document.ActiveByHost[normalizeHost(session.Host)] = session.Account
+	scope := sessionScopeKey(session.Host, session.ClientID)
+	if previousAccount, found := document.ActiveByScope[scope]; found &&
+		!strings.EqualFold(strings.TrimSpace(previousAccount), strings.TrimSpace(session.Account)) {
+		delete(document.Sessions, sessionKey(session.Host, previousAccount, session.ClientID))
+	}
+	document.Sessions[sessionKey(session.Host, session.Account, session.ClientID)] = session
+	document.ActiveByScope[scope] = session.Account
+	document.ActiveScopeByHost[normalizeHost(session.Host)] = scope
 	return store.save(document)
 }
 
-func (store *dpapiSessionStore) DeleteActive(ctx context.Context, host string) error {
+func (store *dpapiSessionStore) DeleteActive(ctx context.Context, host, clientID string) error {
 	if err := contextFailure(ctx); err != nil {
 		return err
 	}
@@ -107,13 +251,35 @@ func (store *dpapiSessionStore) DeleteActive(ctx context.Context, host string) e
 	if err != nil {
 		return err
 	}
-	normalizedHost := normalizeHost(host)
-	account, found := document.ActiveByHost[normalizedHost]
+	scope := sessionScopeKey(host, clientID)
+	account, found := document.ActiveByScope[scope]
 	if !found || strings.TrimSpace(account) == "" {
 		return errSessionNotFound
 	}
-	delete(document.ActiveByHost, normalizedHost)
-	delete(document.Sessions, sessionKey(host, account))
+	delete(document.ActiveByScope, scope)
+	delete(document.Sessions, sessionKey(host, account, clientID))
+	if document.ActiveScopeByHost[normalizeHost(host)] == scope {
+		delete(document.ActiveScopeByHost, normalizeHost(host))
+	}
+	trimmed := strings.TrimSpace(clientID)
+	bindingPrefix := normalizeHost(host) + "\x00"
+	for repositoryKey, bound := range document.ScopeByRepository {
+		if !strings.HasPrefix(repositoryKey, bindingPrefix) {
+			continue
+		}
+		remaining := make([]string, 0, len(bound))
+		for _, entry := range bound {
+			if entry == trimmed {
+				continue
+			}
+			remaining = append(remaining, entry)
+		}
+		if len(remaining) == 0 {
+			delete(document.ScopeByRepository, repositoryKey)
+			continue
+		}
+		document.ScopeByRepository[repositoryKey] = remaining
+	}
 	return store.save(document)
 }
 
@@ -134,17 +300,45 @@ func (store *dpapiSessionStore) load() (sessionDocument, error) {
 		return sessionDocument{}, fmt.Errorf("decrypt protected GitHub App session: %w", err)
 	}
 	var document sessionDocument
+	versionProbe := struct {
+		SchemaVersion int `json:"schemaVersion"`
+	}{}
+	if err := json.Unmarshal(plain, &versionProbe); err != nil || versionProbe.SchemaVersion <= 0 {
+		return sessionDocument{}, errors.New("protected GitHub App session has an invalid format")
+	}
+	if versionProbe.SchemaVersion < sessionStoreSchemaVersion {
+		// The document was written by an older binary with an incompatible
+		// store format. Its sessions are unusable by this binary and the
+		// documented remediation is one fresh login per bound app: discard
+		// the unreadable document without interpreting it and start empty,
+		// so the remediation path never requires manual file surgery. A
+		// document from a newer binary is never discarded and keeps failing
+		// closed.
+		if err := removeSessionFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return sessionDocument{}, fmt.Errorf("discard unreadable session store: %w", err)
+		}
+		return emptySessionDocument(), nil
+	}
+	if versionProbe.SchemaVersion > sessionStoreSchemaVersion {
+		return sessionDocument{}, errors.New("protected GitHub App session has an unsupported schema version")
+	}
 	if err := json.Unmarshal(plain, &document); err != nil {
 		return sessionDocument{}, errors.New("protected GitHub App session has an invalid format")
 	}
-	if document.SchemaVersion != sessionStoreSchemaVersion {
-		return sessionDocument{}, errors.New("protected GitHub App session has an unsupported schema version")
-	}
-	if document.ActiveByHost == nil {
-		document.ActiveByHost = make(map[string]string)
+	if document.ActiveByScope == nil {
+		if len(document.Sessions) != 0 {
+			return sessionDocument{}, errors.New("protected GitHub App session does not use the client-ID-scoped layout")
+		}
+		document.ActiveByScope = make(map[string]string)
 	}
 	if document.Sessions == nil {
 		document.Sessions = make(map[string]Session)
+	}
+	if document.ActiveScopeByHost == nil {
+		document.ActiveScopeByHost = make(map[string]string)
+	}
+	if document.ScopeByRepository == nil {
+		document.ScopeByRepository = make(map[string][]string)
 	}
 	return document, nil
 }
@@ -204,14 +398,12 @@ func defaultDPAPISessionStorePath() (string, error) {
 
 func emptySessionDocument() sessionDocument {
 	return sessionDocument{
-		SchemaVersion: sessionStoreSchemaVersion,
-		ActiveByHost:  make(map[string]string),
-		Sessions:      make(map[string]Session),
+		SchemaVersion:     sessionStoreSchemaVersion,
+		ActiveScopeByHost: make(map[string]string),
+		ActiveByScope:     make(map[string]string),
+		ScopeByRepository: make(map[string][]string),
+		Sessions:          make(map[string]Session),
 	}
-}
-
-func normalizeHost(host string) string {
-	return strings.ToLower(strings.TrimSpace(host))
 }
 
 func contextFailure(ctx context.Context) error {

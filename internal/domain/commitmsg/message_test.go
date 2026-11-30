@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func TestTypesAreCompleteAndDefensivelyCopied(t *testing.T) {
@@ -74,6 +74,7 @@ func TestParseHeader(t *testing.T) {
 		{raw: "feat(ABC-123): ", valid: false, code: problem.CodeCommitHeaderInvalid},
 		{raw: "feat(ABC-123): add\nexport", valid: false, code: problem.CodeCommitHeaderInvalid},
 		{raw: "feat(ABC-123): " + strings.Repeat("a", maxSubjectRunes+1), valid: false, code: problem.CodeCommitDescriptionInvalid},
+		{raw: "feat(ABC-123): feat(ABC-123): add export button", valid: false, code: problem.CodeCommitDescriptionInvalid},
 	} {
 		testCase := testCase
 		t.Run(testCase.raw, func(t *testing.T) {
@@ -409,6 +410,154 @@ func TestInternalSectionAndFooterHelpers(t *testing.T) {
 	}
 }
 
+func TestValidateSubjectRejectsMetadataEnvelope(t *testing.T) {
+	t.Parallel()
+
+	id, err := ticket.ParseID("GQA-19")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, testCase := range []struct {
+		name    string
+		subject string
+		valid   bool
+	}{
+		{name: "reported double prefix", subject: "feat(GQA-19): admit the governance CLI in the canonical tool catalog", valid: false},
+		{name: "bare family prefix at start", subject: "feat: admit the governance CLI", valid: false},
+		{name: "family with scope at start", subject: "fix(GQA-19): resolve timeout", valid: false},
+		{name: "breaking prefix at start", subject: "feat!: replace export contract", valid: false},
+		{name: "mixed case envelope at start", subject: "Feat(GQA-19): admit the CLI", valid: false},
+		{name: "uppercase envelope at start", subject: "FEAT(GQA-19): admit the CLI", valid: false},
+		{name: "mismatched family envelope", subject: "fix(GQA-19): admit the governance CLI", valid: false},
+		{name: "envelope embedded mid subject", subject: "note see fix(GQA-19): for the embedded envelope", valid: false},
+		{name: "envelope at the subject end", subject: "reference the documented feat(GQA-19):", valid: false},
+		{name: "plain subject", subject: "admit the governance CLI in the canonical tool catalog", valid: true},
+		{name: "family token as imperative verb", subject: "test the export button flow", valid: true},
+		{name: "family token inside another word", subject: "defeat(GQA-19): is not a family prefix", valid: true},
+		{name: "parenthesized prose mid subject", subject: "document fix(parser) behavior", valid: true},
+		{name: "scope reference without colon", subject: "reference feat(GQA-19) for context", valid: true},
+		{name: "slash after family word", subject: "ci/cd pipeline notes", valid: true},
+		{name: "colon after non family word", subject: "note: explain the export flow", valid: true},
+	} {
+		testCase := testCase
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewHeader(TypeFeat, id, testCase.subject, false)
+			if testCase.valid {
+				if err != nil {
+					t.Fatalf("NewHeader() error = %v for subject %q", err, testCase.subject)
+				}
+				return
+			}
+			assertProblemCode(t, err, problem.CodeCommitDescriptionInvalid)
+		})
+	}
+}
+
+func TestNewMessageNormalizesCRLFBody(t *testing.T) {
+	t.Parallel()
+
+	id, err := ticket.ParseID("ABC-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := NewHeader(TypeFix, id, "resolve timeout", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	message, err := NewMessage(header, "The timeout now honors cancellation.\r\n\r\nRetries stay bounded.\r\n", nil)
+	if err != nil {
+		t.Fatalf("NewMessage() rejected a CRLF body: %v", err)
+	}
+	if strings.ContainsRune(message.Body(), '\r') {
+		t.Fatalf("Body() kept carriage returns: %q", message.Body())
+	}
+	if message.Body() != "The timeout now honors cancellation.\n\nRetries stay bounded." {
+		t.Fatalf("Body() = %q, want the LF-normalized body", message.Body())
+	}
+	roundTrip, err := Parse(message.String())
+	if err != nil {
+		t.Fatalf("normalized message did not round-trip: %v", err)
+	}
+	if roundTrip.String() != message.String() {
+		t.Fatalf("round-trip changed %q to %q", message.String(), roundTrip.String())
+	}
+}
+
+func TestNewMessageRejectsLoneCarriageReturn(t *testing.T) {
+	t.Parallel()
+
+	id, err := ticket.ParseID("ABC-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := NewHeader(TypeFix, id, "resolve timeout", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = NewMessage(header, "first line\rsecond line", nil)
+	assertProblemCode(t, err, problem.CodeCommitDescriptionInvalid)
+	typed, ok := problem.As(err)
+	if !ok || typed.Rule != "commit messages must use LF or CRLF line endings" {
+		t.Fatalf("lone carriage return rule = %v, want the line-ending rule", err)
+	}
+}
+
+func TestControlCharacterFailureNamesTheOffendingRune(t *testing.T) {
+	t.Parallel()
+
+	id, err := ticket.ParseID("ABC-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := NewHeader(TypeDocs, id, "document export", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := "## Motivation\r\n\r\nClients need exports.\x00"
+	_, err = NewMessage(header, body, nil)
+	assertProblemCode(t, err, problem.CodeCommitDescriptionInvalid)
+
+	typed, ok := problem.As(err)
+	if !ok {
+		t.Fatalf("error %T does not carry a problem: %v", err, err)
+	}
+	if !strings.Contains(typed.Actual, "U+0000 NULL") {
+		t.Fatalf("Actual = %q, want the U+0000 code point", typed.Actual)
+	}
+	if !strings.Contains(typed.Actual, "line 3") || !strings.Contains(typed.Actual, "byte offset") {
+		t.Fatalf("Actual = %q, want the line and byte offset", typed.Actual)
+	}
+	if !strings.Contains(typed.Diagnostic, "line 3 reads:") || !strings.Contains(typed.Diagnostic, "\\u0000") {
+		t.Fatalf("Diagnostic = %q, want the sanitized context line", typed.Diagnostic)
+	}
+}
+
+func TestControlRuneNamesCoverTheInventory(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		runeValue rune
+		want      string
+	}{
+		{runeValue: '\r', want: "CARRIAGE RETURN"},
+		{runeValue: '\t', want: "CHARACTER TABULATION"},
+		{runeValue: '\v', want: "LINE TABULATION"},
+		{runeValue: '\f', want: "FORM FEED"},
+		{runeValue: 0, want: "NULL"},
+		{runeValue: 0x1b, want: "CONTROL CHARACTER"},
+	}
+	for _, testCase := range testCases {
+		if got := controlRuneName(testCase.runeValue); got != testCase.want {
+			t.Fatalf("controlRuneName(U+%04X) = %q, want %q", testCase.runeValue, got, testCase.want)
+		}
+	}
+}
+
 func assertProblemCode(t *testing.T, err error, expected problem.Code) {
 	t.Helper()
 	if err == nil {
@@ -420,6 +569,26 @@ func assertProblemCode(t *testing.T, err error, expected problem.Code) {
 	}
 	if actual.Code != expected {
 		t.Fatalf("problem code = %q, want %q", actual.Code, expected)
+	}
+}
+
+// TestInvalidTypeExpectedRendersTheTypeRegistry pins the error contract
+// against the canonical type registry: when the registry gains a commit
+// family, the error surface must show it without any literal edit.
+func TestInvalidTypeExpectedRendersTheTypeRegistry(t *testing.T) {
+	t.Parallel()
+
+	typed, ok := problem.As(invalidType("feature"))
+	if !ok {
+		t.Fatal("invalidType must return a typed problem")
+	}
+	names := make([]string, 0, len(types))
+	for _, kind := range Types() {
+		names = append(names, kind.String())
+	}
+	want := strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
+	if typed.Expected != want {
+		t.Fatalf("invalidType Expected = %q, want registry-derived %q", typed.Expected, want)
 	}
 }
 

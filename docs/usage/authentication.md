@@ -30,17 +30,164 @@ following before a user runs the CLI:
    eight-hour access token and a six-month refresh token in that mode.
 5. Give the user access to the selected repository. A user token is limited to
    the intersection of the App's installation access and the user's access.
-6. Supply the App's public client ID to the invoking process. It is not a
-   secret:
-
-   ```powershell
-   $env:GIT_GOVERNANCE_GITHUB_APP_CLIENT_ID = "<GitHub-App-client-ID>"
-   ```
+6. Have the App's public client ID ready for the first login. It is not a
+   secret. The user enters it once when `auth login github` prompts for it;
+   the CLI stores it with the protected session, binds the session to the
+   repository selected by the working directory or `--repo`, and never asks
+   for it again for that repository.
 
 The local CLI never receives the App ID, private key, or client secret. The
 Authorization Code Flow is therefore not used locally: GitHub requires a
 client secret for its code exchange even when PKCE is present. The Device Flow
 is the secure native-client flow because it uses only the public client ID.
+No environment variable and no command-line flag supplies the client ID: the
+interactive login prompt is the only entry point, and the stored session is
+the only authority afterwards.
+
+## Session model and multi-project resolution
+
+Every protected local session record is scoped by:
+
+```text
+GitHub host + GitHub account + GitHub App client ID
+```
+
+Sessions are selected by the canonical repository identity of the working
+context, derived from its Git remote:
+
+```text
+GitHub host + repository owner + repository name
+```
+
+A developer authenticates once per repository tenant and per GitHub App
+class — typically one source-publisher App per project, plus one lifecycle
+read App where the project needs Deployments evidence — and the CLI keeps
+every session stored side by side. Several sessions may be bound to the same
+repository: one per GitHub App class. The session that completes
+`auth login github` is bound to the repository selected by the working
+directory or `--repo` at login time; a login with a different App adds its
+own binding instead of moving the existing one. From that point on, no
+environment variable, flag, or repeated input is involved:
+
+- `auth status github` reads the session bound to the repository selected by
+  the working directory or `--repo`. Outside a resolvable GitHub repository
+  context it reports the most recently used host session.
+- `auth logout github` removes the session bound to the selected repository
+  together with its binding; outside a resolvable repository context it
+  removes the most recently used host session.
+- Credential refresh and pull-request publication resolve the session bound
+  to the actual target repository and verify repository authorization against
+  that repository immediately before every GitHub API call.
+
+The local filesystem path of a project is never part of the selection. Moving
+or re-cloning a repository keeps its tenant binding, because the binding key
+is the remote identity, not the path.
+
+## Capability discovery and rebinding
+
+When no binding exists for the target repository — for example after a login
+outside a repository context — credential resolution probes the stored
+sessions of the target host in deterministic client-ID order and selects the
+first session whose GitHub App installation covers the target repository. The
+successful session is then bound to the repository, so later resolutions are
+direct lookups without additional GitHub API calls.
+
+The same discovery runs when a stored binding goes stale, for example when
+the App installation no longer covers the repository. A session that lost
+coverage is skipped, the covering session is rebound, and only a target that
+no stored session can cover fails closed with an actionable authorization
+error. A repository whose sessions all fail token refresh reports the
+re-login remediation instead.
+
+## Capability-scoped session resolution
+
+GitHub API operations require different permission classes. Pull-request
+publication and pull-request inventory reads use the Pull requests class;
+protected-line evidence reads use the Deployments class. Credential
+resolution therefore selects the session per required capability class
+instead of reusing whatever session is bound:
+
+1. It probes the sessions bound to the target repository in deterministic
+   client-ID order, refreshing each token and verifying repository coverage.
+2. It resolves the app registration of every probed session — measured fresh
+   from the public app registration through that session's installation
+   surface, memoized only for the lifetime of the token that measured it and
+   never persisted — and selects the first session that both covers the
+   repository and carries the requested permission class. A covering carrier
+   found during host-wide discovery is bound additively for later
+   capability-scoped resolutions.
+3. A repository whose covering sessions all lack the requested class fails
+   closed with a named capability error and the re-login remediation for that
+   class. A genuine network or authorization failure keeps failing closed as
+   an infrastructure error.
+
+This is the machine-enforced form of the least-privilege class law: the
+source-publisher session is structurally never selected for a
+Deployments-scoped read, and no org-wide read identity exists. The capability
+classification of the allocation inventory stays a fresh measurement per gate
+invocation and never becomes stored claim state.
+
+## Session status and logout with several app classes
+
+`auth status github` reports every session bound to the selected repository —
+one entry per GitHub App class, each with its freshly measured app slug and
+carried permission classes. Measuring a session's card requires its token, so
+a repository-bound status performs live GitHub API calls and fails closed
+when a bound session cannot be measured; the re-login remediation names the
+unmeasurable session. The zero-target form (outside a resolvable repository
+context) stays a token-free recency readout.
+
+`auth logout github` never silently picks one of several bound sessions. When
+several sessions are bound to the repository, an interactive terminal selects
+the session to remove by app identity, and the remaining sessions keep their
+bindings; without an interactive terminal the command fails closed with the
+bound sessions listed. The zero-target form still removes the most recently
+used host session.
+
+## Multiple projects on one workstation
+
+The session is a machine- and user-level credential, not a per-project file.
+A developer authenticates once per repository tenant and then works across
+any number of local projects:
+
+1. The CLI discovers the current repository from the working directory, or
+   from `--repo` when another project is explicitly selected, and derives
+   host, owner, and repository from its remote.
+2. Credential resolution loads the session bound to that repository identity
+   from the native secret store. No project path, environment variable, or
+   flag participates in the selection.
+3. Immediately before a pull-request API call, the CLI verifies that the
+   GitHub App installation and the authenticated user both cover exactly that
+   repository. A repository that no stored session covers fails closed with
+   an actionable authorization error.
+
+This makes cross-project drift structurally impossible: selection follows the
+target repository identity at call time, not a value configured in a shell.
+Working on project A and then project B requires no re-login once each
+project completed its own login; publishing into a repository no stored
+session covers is rejected regardless of which session was used most
+recently.
+
+Host-and-account-only legacy session storage is deliberately not supported.
+The canonical client-ID-scoped layout keeps the standard native-store names;
+it does not create a versioned parallel store. Delete any old local session
+entries before upgrading, then run `auth login github` for each GitHub App
+that needs a local session. Legacy data is never selected, transformed,
+migrated, or assigned to another App; an undeleted incompatible DPAPI document
+is rejected fail-closed. Sessions stored before repository bindings exist
+simply have no binding; the first publication discovers and binds the
+covering session, and one fresh `auth login github` per repository context
+writes the binding immediately.
+
+The repository binding store that predates multi-app-class bindings is the
+same class of breaking local-store change. The upgraded binary discards an
+unreadable prior-format document without interpreting it, so the documented
+remediation works without manual file surgery: run `auth login github` once
+per bound GitHub App. A store document from a newer binary is never discarded
+and keeps failing closed; the stored data is never transformed or re-assigned.
+On the native-tool platforms an unreadable repository-binding record is
+replaced at the next login, and discovery re-derives any dropped binding at
+the next resolution.
 
 The local operating-system secret store must also be available:
 
@@ -51,7 +198,9 @@ The local operating-system secret store must also be available:
 | Linux | Secret Service through `secret-tool` |
 
 There is no plaintext-file fallback. An unavailable native store makes login
-and publication fail closed.
+and publication fail closed. The Linux `secret-tool` dependency and its
+install command are documented in the platform requirement
+[Linux Secret Service](../operations/platform-requirements/linux-secret-service.md).
 
 ## Create and install the GitHub App
 
@@ -63,7 +212,7 @@ so), rather than under an unrelated personal account.
 Configure the registration in this order:
 
 1. **Identity**
-   - Choose a short, unique name, for example `git-governance-pr`.
+   - Choose a short, unique name, for example `git-governance-source-publisher`.
    - Add a clear description such as `Creates governed pull requests.`
    - Set **Homepage URL** to the project or repository URL.
    - Leave **Callback URL** and **Setup URL** empty. Device Flow does not use a
@@ -127,21 +276,35 @@ starts login implicitly.
 
 The command performs this sequence:
 
-1. It sends the public client ID to GitHub's Device Authorization endpoint.
-2. It prints the HTTPS verification URL and one-time user code, then attempts
+1. It prompts for the public GitHub App client ID exactly once. The value is
+   public configuration, not a secret; it is stored with the protected session
+   and never requested again for that repository.
+2. It sends the public client ID to GitHub's Device Authorization endpoint.
+3. It prints the HTTPS verification URL and one-time user code, then attempts
    to open that URL in the native browser. If opening the browser fails, the
    printed URL and code remain sufficient for a manual browser login.
-3. The user signs in to GitHub, verifies any required organization SSO session,
+4. The user signs in to GitHub, verifies any required organization SSO session,
    and approves the GitHub App in the browser.
-4. The CLI polls only at GitHub's requested interval. It honors
+5. The CLI polls only at GitHub's requested interval. It honors
    `authorization_pending`, increases the interval for `slow_down`, and
    fails when the code expires or the user denies approval.
-5. GitHub returns a short-lived user access token and a rotating refresh token.
+6. GitHub returns a short-lived user access token and a rotating refresh token.
    The CLI uses the access token only in memory to identify the account.
-6. Only the host-bound refresh session, public client ID, account name, and
-   refresh expiry are persisted in the native secret store. The access token,
-   device code, authorization header, and refresh token are never written to
-   preferences, logs, JSON output, errors, or command arguments.
+7. Only the host-, account-, and client-ID-bound refresh session, public client
+   ID, account name, and refresh expiry are persisted in the native secret
+   store. When the login runs in a resolvable GitHub repository context —
+   the working directory or `--repo` — the session is additionally bound to
+   that canonical repository identity. The access token, device code,
+   authorization header, and refresh token are never written to preferences,
+   logs, JSON output, errors, or command arguments.
+
+When GitHub rejects the Device Authorization start, the CLI surfaces the
+provider's own diagnostic reason — for example
+`device_flow_disabled — Device Flow must be explicitly enabled for this App` —
+in the non-sensitive diagnostic field of the structured error. The reason is
+length-bounded and never carries tokens or authorization headers, so the
+remediation (for example enabling Device Flow in the GitHub App settings) is
+visible without additional probing.
 
 Check the non-sensitive result afterwards:
 
@@ -149,8 +312,9 @@ Check the non-sensitive result afterwards:
 git governance auth status github
 ```
 
-Status reports host, account, native-store source, and refresh-session expiry.
-It deliberately does not display an access token or refresh token.
+Status reports host, account, native-store source, the bound repository when
+the working context resolves to one, and refresh-session expiry. It
+deliberately does not display an access token or refresh token.
 
 To remove the local session:
 
@@ -166,25 +330,32 @@ required.
 
 ## Pull-request publication after login
 
-With `--pull-request-provider github`, the publisher resolves credentials
-immediately before every GitHub API call:
+The provider is derived from the selected remote; the publisher then resolves
+credentials from the stored session bound to the target repository immediately
+before every GitHub API call. No environment variable, flag, or repeated
+client-ID input participates:
 
-1. It parses the selected Git remote into host, owner, and repository.
+1. It parses the selected Git remote into host, owner, and repository — the
+   canonical repository identity that keys the tenant binding.
 2. For a local session, it accepts only `github.com`; a session for one host
    cannot be sent to another host.
-3. It refreshes an expired or near-expiry access token exactly once per
-   host/account profile while concurrent calls wait for the same result.
-4. It checks the GitHub App installations and repositories visible to the
+3. It loads the session bound to that repository identity; without a binding,
+   capability discovery selects and binds the stored session whose App
+   installation covers the repository.
+4. It refreshes an expired or near-expiry access token exactly once per
+   host/account/client-ID profile while concurrent calls wait for the same
+   result.
+5. It checks the GitHub App installations and repositories visible to the
    authenticated user and rejects a repository that is not in that
    intersection.
-5. It uses the in-memory token for the specific HTTPS request, then returns no
+6. It uses the in-memory token for the specific HTTPS request, then returns no
    credential value in the publication result.
 
 The explicit publish command remains unchanged:
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow ticket publish `
+  workflow ticket publish `
   --push `
   --create-pull-request
 ```
@@ -256,11 +427,64 @@ different privilege boundaries. The local Device Flow App remains limited to
 pull-request access. A separate, broker-backed release-automation identity is
 required for:
 
-- dispatching the protected release or support-line workflow;
 - inspecting the promotion merge, immutable tag, GitHub Release, and
   release-to-develop comparison;
 - creating a required backmerge pull request; and
 - controlled release-line cleanup after its lifecycle is complete.
+
+Protected release and support-line creation has three further ephemeral,
+job-scoped boundaries:
+
+```text
+Release Request Controller
+→ Actions: write, Deployments: write, Contents: read
+→ no Contents: write
+
+Protected-Line Executor
+→ Contents: write and Deployments: write only for one bound request
+
+Automatic Finalizer
+→ Actions: read, Contents: read, Deployments: write
+→ no ref-mutation permission
+```
+
+The request and executor jobs use separate protected environments
+`release-request` and `release-execution`. They receive job-scoped
+`GITHUB_TOKEN` values only in the controller process. Those values are
+ephemeral controller credentials, not static repository secrets, and must
+never be logged or copied to Git transport configuration.
+
+### Functional release and hotfix lanes
+
+No generic `release` environment is an authorization or credential container.
+Each controller is bound to exactly one functional lane:
+
+```text
+release-request
+→ request scope approval
+→ no external credential issuer
+
+release-execution
+→ one request-bound protected ref mutation
+→ no external credential issuer
+
+release-credential-verification
+→ read-only OIDC/WIF invocation of the release credential issuer
+
+release-delivery
+→ immutable regular-release tag and artifact publication
+
+hotfix-delivery
+→ immutable main or support patch tag and delivery verification
+
+hotfix-propagation
+→ provenance-validated fix/* candidate publication
+```
+
+`release-credential-verification` and `hotfix-delivery` each use only their
+own lane-scoped broker URL, WIF provider, and invoker service-account
+variables. A lane must not receive another lane's broker variables, private
+key, installation token, or transport header.
 
 Reconciliation candidate publication is a further, separate privilege boundary.
 The protected `release-reconciliation` environment uses a dedicated publisher
@@ -304,10 +528,15 @@ Enterprise remote; no legacy API-base environment variable is accepted.
 `doctor` verifies Git transport authentication separately with:
 
 ```text
-git push --dry-run --no-verify --porcelain <remote> HEAD:refs/heads/<current-branch>
+git push --dry-run --no-verify --porcelain <remote> HEAD:refs/git-governance/doctor-probe
 ```
 
-It disables terminal prompts and skips Git hooks for that probe. A public read-only repository is
+The probe targets a reserved product-owned reference outside every branch and
+tag namespace: a creation is always a fast-forward, so the result binds only
+to the configured credentials and write authorization — never to the
+checked-out branch, its freshness against the remote, or the checkout shape
+(a detached HEAD probes identically). It disables terminal prompts and skips
+Git hooks for that probe. A public read-only repository is
 therefore not mistaken for authenticated push access. The dry run contacts the
 remote and validates the configured credentials and write authorization, but
 does not create or update a remote ref. A failed or unavailable Git transport

@@ -8,11 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 const (
@@ -99,7 +100,7 @@ func (publisher *Publisher) validate(ctx context.Context, publication port.PullR
 	if err != nil {
 		return err
 	}
-	_, err = publisher.resolveCredential(ctx, repository)
+	_, err = publisher.resolveCredential(ctx, repository, port.CapabilityPullRequests)
 	return err
 }
 
@@ -109,8 +110,8 @@ func (publisher *Publisher) publicationTarget(
 	if publisher == nil {
 		return nil, repositoryRef{}, configurationProblem(
 			"GitHub publisher",
-			"a configured GitHub publisher",
-			"configure --pull-request-provider github before requesting pull-request creation",
+			"a GitHub publisher derived from the selected remote",
+			"select a remote with a supported hosting identity, or bind an authentication session with auth login github, before requesting pull-request creation",
 		)
 	}
 	if publisher.resolver == nil {
@@ -126,6 +127,15 @@ func (publisher *Publisher) publicationTarget(
 			"pull request",
 			"non-empty source, target, and title values",
 			"publish only a fully prepared provider-neutral pull-request intent",
+		)
+	}
+	// The pull-request description is mandatory; see
+	// docs/conventions/pull-requests/description-mandate.md.
+	if strings.TrimSpace(publication.PullRequest.Body) == "" {
+		return nil, repositoryRef{}, configurationProblem(
+			"pull request",
+			"a non-empty description (body) value",
+			"publish only a fully prepared provider-neutral pull-request intent with its mandatory description",
 		)
 	}
 	repository, err := parseRepositoryRemote(publication.RemoteURL)
@@ -162,6 +172,7 @@ type pullRequestResponse struct {
 
 type createPullRequestRequest struct {
 	Title string `json:"title"`
+	Body  string `json:"body"`
 	Head  string `json:"head"`
 	Base  string `json:"base"`
 	Draft bool   `json:"draft"`
@@ -191,7 +202,7 @@ func (publisher *Publisher) findOpenPullRequest(
 	query.Set("base", request.Target.String())
 	endpoint := repositoryEndpoint(apiBase, repository, "pulls", query)
 
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityPullRequests, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", false, err
 	}
@@ -221,12 +232,13 @@ func (publisher *Publisher) createPullRequest(
 ) (port.PublishedPullRequest, error) {
 	body, _ := json.Marshal(createPullRequestRequest{
 		Title: request.Title,
+		Body:  request.Body,
 		Head:  request.Source.String(),
 		Base:  request.Target.String(),
 		Draft: request.Draft,
 	})
 	endpoint := repositoryEndpoint(apiBase, repository, "pulls", nil)
-	response, err := publisher.request(ctx, repository, http.MethodPost, endpoint, bytes.NewReader(body))
+	response, err := publisher.request(ctx, repository, port.CapabilityPullRequests, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return port.PublishedPullRequest{}, err
 	}
@@ -248,11 +260,12 @@ func (publisher *Publisher) createPullRequest(
 func (publisher *Publisher) request(
 	ctx context.Context,
 	repository repositoryRef,
+	capability port.CredentialCapability,
 	method string,
 	endpoint *url.URL,
 	body io.Reader,
 ) (*http.Response, error) {
-	token, err := publisher.resolveCredential(ctx, repository)
+	token, err := publisher.resolveCredential(ctx, repository, capability)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +301,15 @@ func (publisher *Publisher) request(
 	return response, nil
 }
 
-func (publisher *Publisher) resolveCredential(ctx context.Context, repository repositoryRef) (string, error) {
+// resolveCredential obtains the short-lived API token for exactly one
+// repository through the resolver. A capability-aware resolver selects the
+// session per required permission class; a base resolver serves every class
+// from its single brokered identity, whose class is a broker contract.
+func (publisher *Publisher) resolveCredential(
+	ctx context.Context,
+	repository repositoryRef,
+	capability port.CredentialCapability,
+) (string, error) {
 	if publisher == nil || publisher.resolver == nil {
 		return "", configurationProblem(
 			"GitHub App session",
@@ -296,12 +317,27 @@ func (publisher *Publisher) resolveCredential(ctx context.Context, repository re
 			"run auth login github in an interactive terminal before requesting pull-request creation",
 		)
 	}
-	return publisher.resolver.Resolve(ctx, CredentialTarget{
+	target := CredentialTarget{
 		Host:       repository.host,
 		Owner:      repository.owner,
 		Repository: repository.name,
-	})
+	}
+	if capabilityResolver, ok := publisher.resolver.(CapabilityCredentialResolver); ok {
+		return capabilityResolver.ResolveCapability(ctx, target, capability)
+	}
+	return publisher.resolver.Resolve(ctx, target)
 }
+
+// CapabilityCredentialResolver is an optional capability of credential
+// resolvers that select a stored session per required permission class. The
+// capability-missing verdict of the requested class is a distinguishable
+// named condition — resolvers wrap port.ErrCapabilitySessionMissing — and
+// never a silent fallback to a wrong-class session.
+type CapabilityCredentialResolver interface {
+	ResolveCapability(ctx context.Context, target CredentialTarget, capability port.CredentialCapability) (string, error)
+}
+
+var _ CapabilityCredentialResolver = (*AuthService)(nil)
 
 func parseAPIBaseURL(raw string) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
@@ -583,5 +619,107 @@ func configurationProblem(field, expected, remediation string) error {
 	})
 }
 
+const (
+	// pullRequestInventoryPageSize bounds one pull-request inventory page so
+	// the decoded page of full pull-request objects stays far below the
+	// bounded decode budget: full pull-request objects carry large
+	// URL-grids and bodies, so a page of one hundred objects exceeds the
+	// budget and fails the inventory closed. Small pages keep every page
+	// decodable while the page budget preserves the bounded surface total.
+	pullRequestInventoryPageSize = 10
+	pullRequestInventoryMaxPages = 100
+)
+
+// pullRequestInventoryResponse is the bounded projection of one listed
+// pull request: the identifier, the title, the author, the creation time,
+// and the lifecycle facts of the neutral state mapping. The list endpoint
+// carries the merge fact as the nullable merged_at timestamp; the merged
+// boolean exists only on the merge-check and single-resource surfaces, so
+// reading it here would decode every merged pull request as closed.
+type pullRequestInventoryResponse struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	User   struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	CreatedAt time.Time  `json:"created_at"`
+	State     string     `json:"state"`
+	MergedAt  *time.Time `json:"merged_at"`
+}
+
+// ListPullRequests enumerates the complete open and closed pull-request
+// surface of one repository through pagination. Exceeding the bounded
+// pagination budget fails closed instead of silently truncating the surface.
+func (publisher *Publisher) ListPullRequests(
+	ctx context.Context,
+	query port.PullRequestInventoryQuery,
+) ([]port.PullRequestSummary, error) {
+	apiBase, repository, err := publisher.lifecycleTarget(query.RemoteURL)
+	if err != nil {
+		return nil, err
+	}
+
+	summaries := make([]port.PullRequestSummary, 0)
+	for page := 1; page <= pullRequestInventoryMaxPages; page++ {
+		values := url.Values{
+			"state":    {"all"},
+			"per_page": {strconv.Itoa(pullRequestInventoryPageSize)},
+			"page":     {strconv.Itoa(page)},
+		}
+		response, err := publisher.request(ctx, repository, port.CapabilityPullRequests, http.MethodGet, repositoryEndpoint(apiBase, repository, "pulls", values), nil)
+		if err != nil {
+			return nil, err
+		}
+		if response.StatusCode != http.StatusOK {
+			_ = response.Body.Close()
+			return nil, responseProblemWithBody(response, "list the repository pull requests")
+		}
+		var listed []pullRequestInventoryResponse
+		decodeErr := decodeResponse(response.Body, &listed)
+		_ = response.Body.Close()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		for _, pullRequest := range listed {
+			summaries = append(summaries, port.PullRequestSummary{
+				Number:    strconv.Itoa(pullRequest.Number),
+				Title:     pullRequest.Title,
+				Author:    pullRequest.User.Login,
+				CreatedAt: pullRequest.CreatedAt,
+				State:     pullRequestInventoryState(pullRequest.State, pullRequest.MergedAt),
+			})
+		}
+		if len(listed) < pullRequestInventoryPageSize {
+			return summaries, nil
+		}
+	}
+	return nil, problem.New(problem.Details{
+		Code:        problem.CodeExternalCommandFailed,
+		Category:    problem.CategoryExternal,
+		Field:       "GitHub pull request inventory",
+		Actual:      "more than the bounded pagination budget of pull requests",
+		Expected:    "a bounded complete pull-request surface",
+		Rule:        "the allocation inventory must read the complete surface and never silently truncate it",
+		Remediation: "archive or narrow the pull-request history before allocating a new ticket number",
+	})
+}
+
+// pullRequestInventoryState maps the provider pull-request facts onto the
+// neutral lifecycle state: the provider merge fact — the non-null
+// merged_at timestamp of the list response — wins over the raw state
+// value, a closed record without a merge stays closed, and everything else
+// remains open.
+func pullRequestInventoryState(state string, mergedAt *time.Time) port.PullRequestState {
+	switch {
+	case mergedAt != nil:
+		return port.PullRequestStateMerged
+	case strings.EqualFold(strings.TrimSpace(state), "closed"):
+		return port.PullRequestStateClosed
+	default:
+		return port.PullRequestStateOpen
+	}
+}
+
 var _ port.PullRequestPublisher = (*Publisher)(nil)
 var _ port.PullRequestPublisherPreflight = (*Publisher)(nil)
+var _ port.PullRequestInventoryLister = (*Publisher)(nil)

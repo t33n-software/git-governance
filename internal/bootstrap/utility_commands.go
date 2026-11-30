@@ -5,10 +5,10 @@ import (
 	"strconv"
 	"strings"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/policy"
-	"github.com/CyberT33N/git-governance/internal/application/port"
 	"github.com/spf13/cobra"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/policy"
+	"github.com/t33n-software/git-governance/internal/application/port"
 )
 
 func newValidateCommand(application *application) *cobra.Command {
@@ -99,8 +99,13 @@ func newPrePushCommand(application *application) *cobra.Command {
 			})
 		},
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "branch name; defaults to the current branch")
-	command.Flags().StringVar(&baseRaw, "base", "", "explicit target base")
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "branch name; defaults to the current branch")
+	registerBaseFlag(command, &baseRaw, "for pre-push validation")
 	return command
 }
 
@@ -112,6 +117,9 @@ func readPrePushUpdates(command *cobra.Command) ([]branchapp.PushUpdate, error) 
 	return branchapp.ParsePrePushUpdates(reader)
 }
 
+// newConfigCommand exposes the local user-preferences surface. Configuration
+// lives outside the code and follows the canonical precedence and storage
+// convention: docs/conventions/cli/configuration.md.
 func newConfigCommand(application *application) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "config",
@@ -185,7 +193,7 @@ func newConfigKeyAddCommand(application *application) *cobra.Command {
 			})
 		},
 	}
-	command.Flags().StringVar(&keyRaw, "key", "", "ticket key")
+	registerTicketKeyFlag(command, &keyRaw)
 	return command
 }
 
@@ -214,7 +222,7 @@ func newConfigKeyRemoveCommand(application *application) *cobra.Command {
 			})
 		},
 	}
-	command.Flags().StringVar(&keyRaw, "key", "", "ticket key")
+	registerTicketKeyFlag(command, &keyRaw)
 	return command
 }
 
@@ -240,7 +248,7 @@ func newConfigKeyDefaultCommand(application *application) *cobra.Command {
 			})
 		},
 	}
-	command.Flags().StringVar(&keyRaw, "key", "", "ticket key")
+	registerTicketKeyFlag(command, &keyRaw)
 	return command
 }
 
@@ -283,6 +291,9 @@ func newDoctorCommand(application *application) *cobra.Command {
 				return err
 			}
 			if err := result.AuthenticationError(); err != nil {
+				return err
+			}
+			if err := result.SigningError(); err != nil {
 				return err
 			}
 			fields := make(map[string]string, len(result.Checks))

@@ -24,7 +24,7 @@ Run the governed reconciliation:
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release backmerge `
+  workflow release backmerge `
   --release release/2.8.0 `
   --create-pull-request
 ```
@@ -50,11 +50,14 @@ merged, rebased, or otherwise written back into the delivered
 When the Develop protection policy accepts the release head, the controlled
 direct pull request `release/<semver> -> develop` remains valid. When the
 policy requires a current pull-request head, the protected
-`reconciliation-align` operation in `release-control.yml` builds a trusted
-binary from `main`, creates a ticket-bound release-preparation branch, and
-executes `workflow release align-reconciliation-base` there. The operation
+`reconciliation-align` operation in `release-reconciliation.yml` builds a
+trusted binary from `main`, creates a ticket-bound release-preparation branch,
+and executes `workflow release align-reconciliation-base` there. The operation
 merges current Develop only into the preparation branch and opens the reviewed
-merge-commit PR to Develop. It never updates the release ref.
+merge-commit PR to Develop. It never updates the release ref. A local
+invocation returns the workspace to `develop` after a created pull request
+(see [the ticket publication transition](tickets/publish.md)); the protected
+server-side publication never switches its ephemeral checkout.
 
 In the target lifecycle, successful release delivery automatically dispatches
 this controller. It revalidates promotion, tag, published release, artifacts,
@@ -103,9 +106,17 @@ git governance --interactive never --output json --yes `
 
 The local workspace may prepare and push the non-shared candidate branch, but
 it must not create the Develop PR or receive release-automation credentials.
-Dispatch `reconciliation-resume` from `release-control.yml` on `main` with the
-same release, ticket, slug, and the exact candidate branch. The trusted
-controller accepts the branch only when it proves all of the following:
+Dispatch `reconciliation-resume` from `release-reconciliation.yml` on `main`
+with the same release, ticket, slug, and the exact candidate branch. This dispatch is a
+deliberate admission act: whoever triggers it — a human in the GitHub UI, a
+human or agent through `gh`, or a separate explicit command — is
+trust-equivalent, because the protected environment, the server-side
+provenance revalidation, and the publisher identity carry the control. The
+local CLI therefore never triggers this workflow as an automatic side effect
+of the candidate push; the trigger-boundary rationale is recorded in
+[ADR-0010](../../architecture/ADR-0010-TRUSTED-RELEASE-RECONCILIATION-CONTROL.md).
+The trusted controller accepts the branch only when it proves all of the
+following:
 
 - its ticket-bound `chore/*` name matches the supplied ticket and slug;
 - its merge commit has the immutable release ref as first parent and the
@@ -118,6 +129,24 @@ dedicated publisher broker to publish the reviewed merge-commit candidate and
 PR to `develop`. The publisher App has only repository contents and pull
 request permissions required for this path; it has no Ruleset bypass or
 shared-line mutation role.
+
+## Conflict recovery and privileged publication
+
+If that controlled merge conflicts, it remains fail-closed on the non-shared
+preparation branch. Resolve only the reported paths and stage only those exact
+paths. Continue an active merge exclusively through:
+
+```text
+workflow release align-reconciliation-base --resume
+```
+
+The server-side recovery route uses the protected `reconciliation-resume`
+operation in `release-reconciliation.yml`. It validates the ticket-bound
+`resolution_branch`, exact two-parent release/develop merge provenance,
+delivery, quality, and the current Develop revision before publishing a
+preparation-branch PR. The local resolution workspace never receives the
+publisher credential, and neither route may mutate `release/<semver>` or
+`develop` directly.
 
 ## Cleanup
 
