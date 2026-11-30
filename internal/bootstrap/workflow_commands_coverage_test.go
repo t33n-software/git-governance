@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 func TestWorkflowCommandsDryRunHappyPaths(t *testing.T) {
@@ -21,7 +21,7 @@ func TestWorkflowCommandsDryRunHappyPaths(t *testing.T) {
 	}{
 		{
 			name:    "ticket start",
-			current: "feature/ABC-123-add-export",
+			current: "develop",
 			args: []string{
 				"workflow", "ticket", "start",
 				"--family", "feature",
@@ -37,8 +37,13 @@ func TestWorkflowCommandsDryRunHappyPaths(t *testing.T) {
 			args:     []string{"workflow", "ticket", "publish", "--branch", "feature/ABC-123-add-export"},
 		},
 		{
+			name:    "ticket inventory",
+			current: "feature/ABC-123-add-export",
+			args:    []string{"workflow", "ticket", "inventory", "--key", "ABC"},
+		},
+		{
 			name:    "hotfix start",
-			current: "hotfix/ABC-999-payment-timeout",
+			current: "develop",
 			args: []string{
 				"workflow", "hotfix", "start",
 				"--key", "ABC",
@@ -149,6 +154,7 @@ func TestReleaseDryRunsNeverPublishPullRequests(t *testing.T) {
 				"workflow", "release", "promote",
 				"--release", "release/2.8.0",
 				"--create-pull-request",
+				"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 			},
 		},
 		{
@@ -157,6 +163,7 @@ func TestReleaseDryRunsNeverPublishPullRequests(t *testing.T) {
 				"workflow", "release", "backmerge",
 				"--release", "release/2.8.0",
 				"--create-pull-request",
+				"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 			},
 		},
 	}
@@ -175,7 +182,7 @@ func TestReleaseDryRunsNeverPublishPullRequests(t *testing.T) {
 				t,
 				command,
 				append(
-					[]string{"--interactive", "never", "--output", "json", "--yes", "--dry-run", "--pull-request-provider", "github"},
+					[]string{"--interactive", "never", "--output", "json", "--yes", "--dry-run"},
 					testCase.args...,
 				)...,
 			)
@@ -200,7 +207,6 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 				messages: []string{"feat(ABC-123): add export"},
 				args: []string{
 					"workflow", "ticket", "publish",
-					"--branch", "feature/ABC-123-add-export",
 					"--resume",
 				},
 			},
@@ -286,6 +292,7 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 			"--branch", "feature/ABC-123-add-export",
 			"--push",
 			"--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		if err != nil || !strings.Contains(output, "https://example.invalid/pr/explicit") || publisher.calls != 1 {
 			t.Fatalf("explicit PR publication = (%q, %v), publisher=%#v", output, err, publisher)
@@ -311,6 +318,7 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 			"--branch", "feature/ABC-123-add-export",
 			"--push",
 			"--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		assertProblemCode(t, err, problem.CodeExternalCommandFailed)
 	})
@@ -322,7 +330,6 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 			command,
 			"--interactive", "never", "--output", "json", "--yes", "--dry-run",
 			"workflow", "ticket", "publish",
-			"--branch", "feature/ABC-123-add-export",
 			"--resume",
 		)
 		assertProblemCode(t, err, problem.CodeInvalidInput)
@@ -342,7 +349,7 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 				output, err := executeBootstrapCommand(
 					t,
 					command,
-					append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request")...)...,
+					append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections))...)...,
 				)
 				if err != nil || !strings.Contains(output, "https://example.invalid/pr/release") || publisher.calls != 1 {
 					t.Fatalf("release publication = (%q, %v), publisher=%#v", output, err, publisher)
@@ -360,7 +367,7 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 			_, err := executeBootstrapCommand(
 				t,
 				command,
-				append([]string{"--interactive", "never", "--output", "json"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request")...)...,
+				append([]string{"--interactive", "never", "--output", "json"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections))...)...,
 			)
 			assertProblemCode(t, err, problem.CodeInvalidInput)
 		}
@@ -435,6 +442,45 @@ func TestWorkflowCommandsResumeSilentlyAndPublishExplicitly(t *testing.T) {
 	})
 }
 
+// TestResumeEndpointsRejectBranchInputWithResume pins the resume branch
+// contract: a paused rebase fixes the checkout, so the resume derives the
+// branch from the operation state and rejects any supplied --branch
+// fail-closed. Canonical convention:
+// docs/conventions/branches/resume-branch-derivation.md.
+func TestResumeEndpointsRejectBranchInputWithResume(t *testing.T) {
+	t.Run("ticket publish resume rejects --branch", func(t *testing.T) {
+		command := NewWithRuntime(
+			BuildInfo{Version: "test"},
+			commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", []string{"feat(ABC-123): add export"})),
+		)
+		_, err := executeBootstrapCommand(
+			t,
+			command,
+			"--interactive", "never", "--output", "json", "--yes",
+			"workflow", "ticket", "publish",
+			"--branch", "feature/ABC-123-add-export",
+			"--resume",
+		)
+		assertProblemCode(t, err, problem.CodeInvalidInput)
+	})
+
+	t.Run("sync-base resume rejects --branch", func(t *testing.T) {
+		command := NewWithRuntime(
+			BuildInfo{Version: "test"},
+			commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", []string{"feat(ABC-123): add export"})),
+		)
+		_, err := executeBootstrapCommand(
+			t,
+			command,
+			"--interactive", "never", "--output", "json", "--yes",
+			"branch", "sync-base",
+			"--branch", "feature/ABC-123-add-export",
+			"--resume",
+		)
+		assertProblemCode(t, err, problem.CodeInvalidInput)
+	})
+}
+
 func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 	t.Run("rejects incomplete publication flags before mutation", func(t *testing.T) {
 		for _, arguments := range [][]string{
@@ -472,6 +518,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 					"workflow", "hotfix", "publish",
 					"--affected-line", "main",
 					"--resume", "--push", "--create-pull-request",
+					"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 				},
 			},
 			{
@@ -481,6 +528,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 					"workflow", "release", "publish-stabilization",
 					"--release", "release/2.8.0",
 					"--resume", "--push", "--create-pull-request",
+					"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 				},
 			},
 		} {
@@ -556,7 +604,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 		_, err = executeBootstrapCommand(
 			t,
 			command,
-			append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(baseArguments, "--push", "--create-pull-request")...)...,
+			append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(baseArguments, "--push", "--create-pull-request", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections))...)...,
 		)
 		if !errors.Is(err, publisherErr) {
 			t.Fatalf("propagation publisher error = %v", err)
@@ -576,6 +624,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 			"--target-line", "develop",
 			"--commit", strings.Repeat("a", 40),
 			"--push", "--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		if !errors.Is(err, publisherErr) {
 			t.Fatalf("new propagation publisher error = %v, want %v", err, publisherErr)
@@ -608,6 +657,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 			"workflow", "ticket", "publish",
 			"--branch", "feature/ABC-123-add-export",
 			"--push", "--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		if !errors.Is(err, preflightErr) {
 			t.Fatalf("ticket preflight error = %v, want %v", err, preflightErr)
@@ -623,7 +673,7 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 			_, err := executeBootstrapCommand(
 				t,
 				command,
-				append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request")...)...,
+				append([]string{"--interactive", "never", "--output", "json", "--yes"}, append(commandPath, "--release", "release/2.8.0", "--create-pull-request", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections))...)...,
 			)
 			if !errors.Is(err, preflightErr) {
 				t.Fatalf("release preflight error = %v, want %v", err, preflightErr)
@@ -632,8 +682,8 @@ func TestWorkflowCommandsCoverSilentContinuationFailurePaths(t *testing.T) {
 	})
 }
 
-func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T) {
-	t.Run("dispatches a protected release line through the configured lifecycle provider", func(t *testing.T) {
+func TestReleaseCommandsRejectUnboundProtectedLineDispatchAndSkipNoopBackmerges(t *testing.T) {
+	t.Run("rejects an unbound protected release dispatch", func(t *testing.T) {
 		git := newCommandGit(t, "feature/ABC-123-add-export", nil)
 		runtime := commandRuntime(git)
 		publisher := &workflowRecordingPublisher{}
@@ -644,15 +694,12 @@ func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T
 			t,
 			command,
 			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
 			"workflow", "release", "cut",
 			"--version", "2.8.0", "--dispatch",
 		)
-		if err != nil || publisher.dispatchCalls != 1 ||
-			publisher.dispatchRequest.Workflow != "create-protected-line.yml" ||
-			!strings.Contains(output, `"dispatchRequested":"true"`) ||
-			!strings.Contains(output, "protected-line") {
-			t.Fatalf("release dispatch = (%q, %v), publisher=%#v", output, err, publisher)
+		assertProblemCode(t, err, problem.CodeConfigurationUnavailable)
+		if output != "" || publisher.dispatchCalls != 0 {
+			t.Fatalf("unbound release dispatch = (%q, %v), publisher=%#v", output, err, publisher)
 		}
 	})
 
@@ -676,9 +723,9 @@ func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T
 			t,
 			command,
 			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
 			"workflow", "release", "backmerge",
 			"--release", "release/2.8.0", "--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		if err != nil || publisher.lifecycleCalls != 1 || publisher.calls != 0 ||
 			!strings.Contains(output, `"status":"not-required"`) {
@@ -686,7 +733,7 @@ func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T
 		}
 	})
 
-	t.Run("dispatches support and rejects dispatch without a lifecycle adapter", func(t *testing.T) {
+	t.Run("rejects an unbound support dispatch regardless of provider composition", func(t *testing.T) {
 		git := newCommandGit(t, "feature/ABC-123-add-export", nil)
 		runtime := commandRuntime(git)
 		publisher := &workflowRecordingPublisher{}
@@ -696,12 +743,12 @@ func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T
 			t,
 			command,
 			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
 			"workflow", "release", "support",
 			"--version", "2.8", "--dispatch",
 		)
-		if err != nil || publisher.dispatchCalls != 1 || !strings.Contains(output, `"dispatchRequested":"true"`) {
-			t.Fatalf("support dispatch = (%q, %v), publisher=%#v", output, err, publisher)
+		assertProblemCode(t, err, problem.CodeConfigurationUnavailable)
+		if output != "" || publisher.dispatchCalls != 0 {
+			t.Fatalf("unbound support dispatch = (%q, %v), publisher=%#v", output, err, publisher)
 		}
 
 		runtime = commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", nil))
@@ -711,59 +758,15 @@ func TestReleaseCommandsDispatchProtectedLinesAndSkipNoopBackmerges(t *testing.T
 			t,
 			command,
 			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
 			"workflow", "release", "cut",
 			"--version", "2.8.0", "--dispatch",
 		)
-		assertProblemCode(t, err, problem.CodeExternalCommandFailed)
-
-		runtime = commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", nil))
-		runtime.Publisher = &workflowRecordingPublisher{dispatchErr: errors.New("dispatch unavailable")}
-		command = NewWithRuntime(BuildInfo{Version: "test"}, runtime)
-		_, err = executeBootstrapCommand(
-			t,
-			command,
-			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
-			"workflow", "release", "cut",
-			"--version", "2.8.0", "--dispatch",
-		)
-		if !errors.Is(err, runtime.Publisher.(*workflowRecordingPublisher).dispatchErr) {
-			t.Fatalf("cut dispatch error = %v", err)
-		}
-
-		runtime = commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", nil))
-		runtime.Publisher = &workflowRecordingPublisher{dispatchErr: errors.New("support dispatch unavailable")}
-		command = NewWithRuntime(BuildInfo{Version: "test"}, runtime)
-		_, err = executeBootstrapCommand(
-			t,
-			command,
-			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
-			"workflow", "release", "support",
-			"--version", "2.8", "--dispatch",
-		)
-		if !errors.Is(err, runtime.Publisher.(*workflowRecordingPublisher).dispatchErr) {
-			t.Fatalf("support dispatch error = %v", err)
-		}
-
-		runtime = commandRuntime(newCommandGit(t, "feature/ABC-123-add-export", nil))
-		runtime.Publisher = plainWorkflowPublisher{}
-		command = NewWithRuntime(BuildInfo{Version: "test"}, runtime)
-		_, err = executeBootstrapCommand(
-			t,
-			command,
-			"--interactive", "never", "--output", "json", "--yes",
-			"--pull-request-provider", "github",
-			"workflow", "release", "support",
-			"--version", "2.8", "--dispatch",
-		)
-		assertProblemCode(t, err, problem.CodeExternalCommandFailed)
+		assertProblemCode(t, err, problem.CodeConfigurationUnavailable)
 	})
 }
 
 func TestInteractiveTicketStartReportsRemoteRefresh(t *testing.T) {
-	git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+	git := newBranchCommandGit(t, "develop")
 	application := newBranchCommandApplication(git, nil, &commandHelperPrompt{}, "human")
 	application.options.yes = true
 
@@ -820,7 +823,9 @@ func TestInteractiveTicketPublishFromScratchConfirmsSquashTransfer(t *testing.T)
 		t,
 		newTicketPublishCommand(application),
 		context.Background(),
-		"--message", "feat(ABC-123): add export",
+		"--type", "feat",
+		"--subject", "add export",
+		"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 	)
 	if err != nil {
 		t.Fatalf("scratch ticket publish error = %v", err)
@@ -867,6 +872,7 @@ func TestInteractiveTicketPublishResumesRebaseAndOffersPublicationSteps(t *testi
 	prompt := &commandHelperPrompt{
 		selects:  []commandHelperStringReply{{value: "retry"}},
 		confirms: []commandHelperConfirmReply{{value: true}, {value: true}, {value: true}},
+		inputs:   []commandHelperStringReply{{value: "Summary: Add the export button.\n\nScope and Non-Goals: The export button only.\n\nCommit Series:\n- feat(ABC-123): add export button\n\nRisk and Rollback: Low; revert the commit.\n\nVerification and Review Focus: Unit tests; review the button wiring."}},
 	}
 	publisher := &workflowRecordingPublisher{result: port.PublishedPullRequest{URL: "https://example.invalid/pr/42"}}
 	runtime := commandRuntime(git)
@@ -944,7 +950,9 @@ func TestInteractiveScratchTicketPublishResumesRebaseWithoutRepeatingTransfer(t 
 		t,
 		newTicketPublishCommand(application),
 		context.Background(),
-		"--message", "feat(ABC-123): add export",
+		"--type", "feat",
+		"--subject", "add export",
+		"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 	)
 	if err != nil || stderr != "" {
 		t.Fatalf("scratch rebase retry = (%q, %q, %v)", stdout, stderr, err)
@@ -993,7 +1001,9 @@ func TestInteractiveScratchTicketPublishResumesSquashMergeConflict(t *testing.T)
 		t,
 		newTicketPublishCommand(application),
 		context.Background(),
-		"--message", "feat(ABC-123): add export",
+		"--type", "feat",
+		"--subject", "add export",
+		"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 	)
 	if err != nil || stderr != "" {
 		t.Fatalf("scratch squash retry = (%q, %q, %v)", stdout, stderr, err)
@@ -1075,7 +1085,9 @@ func TestTicketPublishInteractionFailureAndProviderIntentPaths(t *testing.T) {
 			t,
 			newTicketPublishCommand(application),
 			context.Background(),
-			"--message", "feat(ABC-123): add export",
+			"--type", "feat",
+			"--subject", "add export",
+			"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 		)
 		assertProblemCode(t, err, problem.CodeOperationCancelled)
 	})
@@ -1144,7 +1156,9 @@ func TestTicketPublishScratchInputContracts(t *testing.T) {
 			newTicketPublishCommand(application),
 			context.Background(),
 			"--target", target.String(),
-			"--message", "feat(ABC-123): add export",
+			"--type", "feat",
+			"--subject", "add export",
+			"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 		)
 		if err != nil {
 			t.Fatalf("explicit scratch target dry-run error = %v", err)
@@ -1173,7 +1187,9 @@ func TestTicketPublishScratchInputContracts(t *testing.T) {
 			t,
 			newTicketPublishCommand(newBranchCommandApplication(git, nil, nil, "human")),
 			context.Background(),
-			"--message", "feat(ABC-123): add export",
+			"--type", "feat",
+			"--subject", "add export",
+			"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 		)
 		assertProblemCode(t, err, problem.CodeScratchSourceBranchMissing)
 
@@ -1182,9 +1198,11 @@ func TestTicketPublishScratchInputContracts(t *testing.T) {
 			t,
 			newTicketPublishCommand(newBranchCommandApplication(git, nil, nil, "human")),
 			context.Background(),
-			"--message", "not a Conventional Commit",
+			"--type", "feat",
+			"--subject", "feat(ABC-123): add export",
+			"--commit-body-file", writeMessageFile(t, "## Motivation\n\nDocuments the discarded experiment paths."),
 		)
-		assertProblemCode(t, err, problem.CodeCommitHeaderInvalid)
+		assertProblemCode(t, err, problem.CodeCommitDescriptionInvalid)
 	})
 
 	t.Run("rejects scratch-only options for official branches", func(t *testing.T) {
@@ -1193,7 +1211,7 @@ func TestTicketPublishScratchInputContracts(t *testing.T) {
 			t,
 			newTicketPublishCommand(newBranchCommandApplication(git, nil, nil, "human")),
 			context.Background(),
-			"--message", "feat(ABC-123): add export",
+			"--type", "feat",
 		)
 		assertProblemCode(t, err, problem.CodeInvalidInput)
 	})

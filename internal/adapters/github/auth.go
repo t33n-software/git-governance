@@ -2,17 +2,21 @@ package github
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 const (
@@ -26,6 +30,12 @@ const (
 
 var errSessionNotFound = errors.New("GitHub App session not found")
 
+// errRepositoryNotCovered marks the fail-closed coverage verdict of a session
+// whose GitHub App installation does not include the requested repository.
+// Discovery uses it to skip candidates; callers always see the wrapped
+// problem, never the sentinel itself.
+var errRepositoryNotCovered = errors.New("GitHub App installation does not cover the repository")
+
 // CredentialTarget identifies the exact GitHub repository for which an API
 // credential is requested. A resolver must reject a host mismatch rather than
 // attempting to reuse a credential for another GitHub host.
@@ -33,6 +43,21 @@ type CredentialTarget struct {
 	Host       string
 	Owner      string
 	Repository string
+}
+
+// ParseCredentialTarget derives the canonical repository identity from a Git
+// remote URL. It is the single entry point that turns a working-context
+// remote into the tenant key used for session selection.
+func ParseCredentialTarget(remoteURL string) (CredentialTarget, error) {
+	reference, err := parseRepositoryRemote(remoteURL)
+	if err != nil {
+		return CredentialTarget{}, err
+	}
+	return CredentialTarget{
+		Host:       reference.host,
+		Owner:      reference.owner,
+		Repository: reference.name,
+	}, nil
 }
 
 // CredentialResolver obtains a short-lived API token immediately before a
@@ -45,9 +70,32 @@ type CredentialResolver interface {
 // SessionStore persists only refresh credentials and non-sensitive profile
 // metadata in a native operating-system secret store.
 type SessionStore interface {
-	LoadActive(context.Context, string) (Session, error)
+	// LoadActive returns the active session for exactly one host and client
+	// ID pair.
+	LoadActive(context.Context, string, string) (Session, error)
+	// LoadActiveForHost returns the most recently used session for a host
+	// without requiring the caller to know its client ID. It is a recency
+	// pointer for status, logout, and discovery ordering, never the
+	// publication selection path. A missing pointer fails closed with
+	// errSessionNotFound.
+	LoadActiveForHost(context.Context, string) (Session, error)
+	// ListForRepository returns every session bound to exactly one canonical
+	// repository identity in deterministic client-ID order. An empty result
+	// means no binding exists and sends the caller to capability discovery.
+	ListForRepository(ctx context.Context, host, owner, repository string) ([]Session, error)
+	// ListForHost returns every active session scope stored for a host in
+	// deterministic order.
+	ListForHost(ctx context.Context, host string) ([]Session, error)
+	// BindRepository upserts the binding of one canonical repository identity
+	// to the session scope of the given client ID. Several sessions may be
+	// bound to one repository — one per GitHub App class — so a login with a
+	// different app adds a binding instead of moving the existing one.
+	// Binding an unknown scope fails closed.
+	BindRepository(ctx context.Context, host, owner, repository, clientID string) error
 	SaveActive(context.Context, Session) error
-	DeleteActive(context.Context, string) error
+	// DeleteActive removes the active session for one host and client ID
+	// pair together with its repository bindings.
+	DeleteActive(context.Context, string, string) error
 }
 
 // Session is the persistent, protected portion of a GitHub App login. It
@@ -70,21 +118,47 @@ type DeviceAuthorization struct {
 	Interval        time.Duration
 }
 
-// LoginRequest contains the non-secret GitHub App client ID and a callback
-// used by the CLI to display the user verification instructions.
+// LoginRequest contains the non-secret GitHub App client ID, the optional
+// repository binding of the selected working context, and a callback used by
+// the CLI to display the user verification instructions.
 type LoginRequest struct {
-	ClientID              string
+	ClientID string
+	// Repository binds the new session to the canonical repository identity
+	// of the working context the login runs in. The zero value skips the
+	// binding; capability discovery rebinds on first publication.
+	Repository            CredentialTarget
 	OnDeviceAuthorization func(DeviceAuthorization) error
 }
 
 // SessionStatus contains only non-sensitive session metadata suitable for
-// human and JSON reports.
+// human and JSON reports. Repository names the bound canonical repository
+// identity and stays empty for host-level recency results. AppSlug and
+// Capabilities carry the freshly measured public app registration of the
+// session when the status measured the capability card; a host-level recency
+// result stays unmeasured and carries neither value.
 type SessionStatus struct {
 	Host                  string    `json:"host"`
 	Account               string    `json:"account"`
+	ClientID              string    `json:"clientID,omitempty"`
 	Source                string    `json:"source"`
+	Repository            string    `json:"repository,omitempty"`
+	AppSlug               string    `json:"appSlug,omitempty"`
+	Capabilities          []string  `json:"capabilities,omitempty"`
 	RefreshTokenExpiresAt time.Time `json:"refreshTokenExpiresAt"`
 	RefreshState          string    `json:"refreshState"`
+}
+
+// LogoutRequest selects the session to remove. Repository binds the removal
+// to one canonical repository identity; the zero value targets the most
+// recently used host session. OnSessionSelection resolves ambiguity when
+// several sessions are bound to the repository: it receives the candidates in
+// deterministic client-ID order carrying stored identity metadata only and
+// returns the session to remove. A nil callback with several bound sessions
+// fails closed with the candidate list — logout never silently picks one of
+// several app classes.
+type LogoutRequest struct {
+	Repository         CredentialTarget
+	OnSessionSelection func(candidates []SessionStatus) (SessionStatus, error)
 }
 
 // AuthProvider is the GitHub-specific platform capability used by the
@@ -93,8 +167,18 @@ type SessionStatus struct {
 type AuthProvider interface {
 	CredentialResolver
 	Login(context.Context, LoginRequest) (SessionStatus, error)
-	Status(context.Context) (SessionStatus, error)
-	Logout(context.Context) (SessionStatus, error)
+	// Status reports every session bound to the given repository target — one
+	// entry per bound GitHub App class, each with its freshly measured public
+	// app registration. A repository without a binding yet is answered by the
+	// same host-wide discovery the credential paths use, reporting every
+	// covering session without binding it. The zero target reports the most
+	// recently used host session without any measurement.
+	Status(context.Context, CredentialTarget) ([]SessionStatus, error)
+	// Logout removes one session selected from the bindings of the given
+	// repository target. When several sessions are bound, the request's
+	// selection callback resolves the ambiguity; a nil callback fails closed.
+	// The zero target removes the most recently used host session.
+	Logout(context.Context, LogoutRequest) (SessionStatus, error)
 }
 
 // AuthOptions provides injectable seams for the GitHub OAuth and API client.
@@ -125,11 +209,21 @@ type AuthService struct {
 	cached     map[string]cachedToken
 	refreshing map[string]*refreshCall
 	authorized map[string]time.Time
+	cards      map[string]cachedCard
 }
 
 type cachedToken struct {
 	value     string
 	expiresAt time.Time
+}
+
+// cachedCard memoizes one measured app registration for exactly one token
+// cycle. The card is re-measured with every new token, so the capability
+// classification of a session never outlives the credential that measured it
+// and is never persisted.
+type cachedCard struct {
+	registration appRegistrationResponse
+	expiresAt    time.Time
 }
 
 type refreshCall struct {
@@ -165,7 +259,8 @@ type installationsResponse struct {
 }
 
 type installationResponse struct {
-	ID int64 `json:"id"`
+	ID      int64  `json:"id"`
+	AppSlug string `json:"app_slug"`
 }
 
 type installationRepositoriesResponse struct {
@@ -219,20 +314,29 @@ func NewAuthService(options AuthOptions) *AuthService {
 		cached:       make(map[string]cachedToken),
 		refreshing:   make(map[string]*refreshCall),
 		authorized:   make(map[string]time.Time),
+		cards:        make(map[string]cachedCard),
 	}
 }
 
 // Login starts an explicit Device Flow login, waits for user authorization,
-// validates the user identity, and persists only the refresh session.
+// validates the user identity, and persists only the refresh session. The
+// public GitHub App client ID is supplied with the request; the persisted
+// session becomes the most recently used session for the host and, when the
+// request carries a repository target, the bound session for that canonical
+// repository identity.
 func (service *AuthService) Login(ctx context.Context, request LoginRequest) (SessionStatus, error) {
 	if err := service.contextError(ctx, "GitHub App login"); err != nil {
 		return SessionStatus{}, err
 	}
-	clientID, err := validateClientID(request.ClientID)
+	requestClientID, err := validateClientID(request.ClientID)
 	if err != nil {
 		return SessionStatus{}, err
 	}
-	device, deviceCode, err := service.requestDeviceAuthorization(ctx, clientID)
+	repository, bindRepository, err := service.validateLoginRepository(request.Repository)
+	if err != nil {
+		return SessionStatus{}, err
+	}
+	device, deviceCode, err := service.requestDeviceAuthorization(ctx, requestClientID)
 	if err != nil {
 		return SessionStatus{}, err
 	}
@@ -241,7 +345,7 @@ func (service *AuthService) Login(ctx context.Context, request LoginRequest) (Se
 			return SessionStatus{}, err
 		}
 	}
-	tokens, err := service.pollForTokens(ctx, clientID, device, deviceCode)
+	tokens, err := service.pollForTokens(ctx, requestClientID, device, deviceCode)
 	if err != nil {
 		return SessionStatus{}, err
 	}
@@ -252,51 +356,263 @@ func (service *AuthService) Login(ctx context.Context, request LoginRequest) (Se
 	session := Session{
 		Host:                  service.host,
 		Account:               account,
-		ClientID:              clientID,
+		ClientID:              requestClientID,
 		RefreshToken:          tokens.RefreshToken,
 		RefreshTokenExpiresAt: service.now().Add(time.Duration(tokens.RefreshTokenExpiresIn) * time.Second),
 	}
 	if err := service.store.SaveActive(ctx, session); err != nil {
 		return SessionStatus{}, sessionStoreProblem("save", err)
 	}
+	if bindRepository {
+		if err := service.store.BindRepository(
+			ctx, repository.Host, repository.Owner, repository.Repository, session.ClientID,
+		); err != nil {
+			return SessionStatus{}, sessionStoreProblem("bind", err)
+		}
+	}
 	service.forgetSession(session)
-	return sessionStatus(session, service.now()), nil
-}
-
-// Status reads protected session metadata without resolving an access token or
-// making a GitHub API call.
-func (service *AuthService) Status(ctx context.Context) (SessionStatus, error) {
-	if err := service.contextError(ctx, "GitHub App status"); err != nil {
-		return SessionStatus{}, err
+	status := sessionStatus(session, service.now())
+	if bindRepository {
+		status.Repository = repository.Owner + "/" + repository.Repository
 	}
-	session, err := service.store.LoadActive(ctx, service.host)
-	if err != nil {
-		return SessionStatus{}, sessionStoreProblem("load", err)
-	}
-	if err := validateSession(session, service.host); err != nil {
-		return SessionStatus{}, err
-	}
-	return sessionStatus(session, service.now()), nil
-}
-
-// Logout removes the protected local refresh session. Device-flow refresh
-// tokens cannot be revoked by this client without a GitHub App client secret,
-// which is intentionally never present on developer machines.
-func (service *AuthService) Logout(ctx context.Context) (SessionStatus, error) {
-	status, err := service.Status(ctx)
-	if err != nil {
-		return SessionStatus{}, err
-	}
-	if err := service.store.DeleteActive(ctx, service.host); err != nil {
-		return SessionStatus{}, sessionStoreProblem("delete", err)
-	}
-	service.forgetSession(Session{Host: status.Host, Account: status.Account})
 	return status, nil
 }
 
+// Status reports every session bound to the given repository target — one
+// entry per bound GitHub App class, each with its freshly measured public app
+// registration. When the repository has no binding yet, the status falls back
+// to the same host-wide discovery the credential-resolution paths use and
+// reports every covering session; the query never binds a session itself.
+// The zero target reports the most recently used host session without any
+// measurement. A repository target fails closed when a candidate cannot be
+// measured, and with the re-login remediation when no session covers the
+// repository.
+func (service *AuthService) Status(ctx context.Context, repository CredentialTarget) ([]SessionStatus, error) {
+	if err := service.contextError(ctx, "GitHub App status"); err != nil {
+		return nil, err
+	}
+	if repository.Host == "" && repository.Owner == "" && repository.Repository == "" {
+		session, err := service.store.LoadActiveForHost(ctx, service.host)
+		if err != nil {
+			return nil, sessionStoreProblem("load", err)
+		}
+		return []SessionStatus{sessionStatus(session, service.now())}, nil
+	}
+	validated, err := service.validateTarget(repository)
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := service.store.ListForRepository(ctx, validated.Host, validated.Owner, validated.Repository)
+	if err != nil {
+		return nil, sessionStoreProblem("load", err)
+	}
+	if len(sessions) == 0 {
+		return service.discoveredStatuses(ctx, validated)
+	}
+	statuses := make([]SessionStatus, 0, len(sessions))
+	for _, session := range sessions {
+		token, err := service.accessToken(ctx, session)
+		if err != nil {
+			return nil, err
+		}
+		registration, err := service.sessionAppRegistration(ctx, session, token.value)
+		if err != nil {
+			return nil, err
+		}
+		status := sessionStatus(session, service.now())
+		status.Repository = validated.Owner + "/" + validated.Repository
+		status.AppSlug = registration.Slug
+		status.Capabilities = sortedPermissionNames(registration.Permissions)
+		statuses = append(statuses, status)
+	}
+	return statuses, nil
+}
+
+// discoveredStatuses answers a repository target that has no binding yet with
+// the same host-wide discovery the credential-resolution paths use: the
+// stored sessions of the host are probed in deterministic client-ID order and
+// every session whose GitHub App installation covers the repository is
+// reported with its freshly measured registration. The status query never
+// binds a session — binding remains the exclusive side effect of the
+// publication-time resolution paths. Candidates that do not cover the
+// repository are skipped; a covering candidate whose measurement fails fails
+// the whole status closed; when no candidate covers the repository the
+// re-login remediation verdict is preserved.
+func (service *AuthService) discoveredStatuses(
+	ctx context.Context,
+	validated CredentialTarget,
+) ([]SessionStatus, error) {
+	sessions, err := service.store.ListForHost(ctx, validated.Host)
+	if err != nil {
+		return nil, sessionStoreProblem("load", err)
+	}
+	// Client IDs are unique per host scope by store construction, so the sort
+	// key is total and the probe order deterministic.
+	ordered := append([]Session(nil), sessions...)
+	sort.Slice(ordered, func(left, right int) bool {
+		return ordered[left].ClientID < ordered[right].ClientID
+	})
+	statuses := make([]SessionStatus, 0, len(ordered))
+	var hardErr error
+	refreshFailures := 0
+	for _, session := range ordered {
+		token, err := service.accessToken(ctx, session)
+		if err != nil {
+			if value, ok := problem.As(err); ok && value.Category == problem.CategoryExternal {
+				if hardErr == nil {
+					hardErr = err
+				}
+			} else {
+				refreshFailures++
+			}
+			continue
+		}
+		if err := service.ensureRepositoryAuthorization(ctx, session, token, validated); err != nil {
+			if errors.Is(err, errRepositoryNotCovered) {
+				continue
+			}
+			if hardErr == nil {
+				hardErr = err
+			}
+			continue
+		}
+		registration, err := service.sessionAppRegistration(ctx, session, token.value)
+		if err != nil {
+			return nil, err
+		}
+		status := sessionStatus(session, service.now())
+		status.Repository = validated.Owner + "/" + validated.Repository
+		status.AppSlug = registration.Slug
+		status.Capabilities = sortedPermissionNames(registration.Permissions)
+		statuses = append(statuses, status)
+	}
+	if len(statuses) > 0 {
+		return statuses, nil
+	}
+	if hardErr != nil {
+		return nil, hardErr
+	}
+	if len(ordered) > 0 && refreshFailures == len(ordered) {
+		return nil, oauthProblem("refresh_token_expired", "run auth login github again")
+	}
+	return nil, sessionStoreProblem("load", errSessionNotFound)
+}
+
+// Logout removes one protected local refresh session selected by the given
+// repository target, or the most recently used host session for the zero
+// target. When several sessions are bound to the repository, the request's
+// selection callback resolves the ambiguity; a nil callback fails closed.
+// Device-flow refresh tokens cannot be revoked by this client without a
+// GitHub App client secret, which is intentionally never present on developer
+// machines.
+func (service *AuthService) Logout(ctx context.Context, request LogoutRequest) (SessionStatus, error) {
+	if err := service.contextError(ctx, "GitHub App logout"); err != nil {
+		return SessionStatus{}, err
+	}
+	target := request.Repository
+	if target.Host == "" && target.Owner == "" && target.Repository == "" {
+		session, err := service.store.LoadActiveForHost(ctx, service.host)
+		if err != nil {
+			return SessionStatus{}, sessionStoreProblem("load", err)
+		}
+		if err := service.store.DeleteActive(ctx, service.host, session.ClientID); err != nil {
+			return SessionStatus{}, sessionStoreProblem("delete", err)
+		}
+		service.forgetSession(session)
+		return sessionStatus(session, service.now()), nil
+	}
+	validated, err := service.validateTarget(target)
+	if err != nil {
+		return SessionStatus{}, err
+	}
+	sessions, err := service.store.ListForRepository(ctx, validated.Host, validated.Owner, validated.Repository)
+	if err != nil {
+		return SessionStatus{}, sessionStoreProblem("load", err)
+	}
+	if len(sessions) == 0 {
+		return SessionStatus{}, sessionStoreProblem("load", errSessionNotFound)
+	}
+	selected := sessions[0]
+	if len(sessions) > 1 {
+		chosen, err := selectLogoutSession(validated, sessions, request.OnSessionSelection)
+		if err != nil {
+			return SessionStatus{}, err
+		}
+		selected = chosen
+	}
+	if err := service.store.DeleteActive(ctx, service.host, selected.ClientID); err != nil {
+		return SessionStatus{}, sessionStoreProblem("delete", err)
+	}
+	service.forgetSession(selected)
+	status := sessionStatus(selected, service.now())
+	status.Repository = validated.Owner + "/" + validated.Repository
+	return status, nil
+}
+
+// selectLogoutSession resolves one session from several bound candidates. The
+// callback receives stored identity metadata only — no token is resolved and
+// no measurement runs during logout. A nil callback or a callback verdict
+// outside the candidate set fails closed.
+func selectLogoutSession(
+	target CredentialTarget,
+	sessions []Session,
+	onSelection func(candidates []SessionStatus) (SessionStatus, error),
+) (Session, error) {
+	if onSelection == nil {
+		return Session{}, ambiguousLogoutProblem(target, sessions)
+	}
+	candidates := make([]SessionStatus, 0, len(sessions))
+	for _, session := range sessions {
+		status := sessionStatus(session, time.Now())
+		status.Repository = target.Owner + "/" + target.Repository
+		candidates = append(candidates, status)
+	}
+	chosen, err := onSelection(candidates)
+	if err != nil {
+		return Session{}, err
+	}
+	for _, session := range sessions {
+		if session.ClientID == chosen.ClientID && strings.EqualFold(session.Account, chosen.Account) {
+			return session, nil
+		}
+	}
+	return Session{}, problem.New(problem.Details{
+		Code:        problem.CodeInvalidInput,
+		Category:    problem.CategoryUsage,
+		Field:       "GitHub App session selection",
+		Actual:      chosen.ClientID,
+		Expected:    "one of the bound sessions offered for selection",
+		Rule:        "logout removes exactly the session the selection returned",
+		Remediation: "select one of the offered bound sessions",
+	})
+}
+
+// ambiguousLogoutProblem is the fail-closed verdict when several sessions are
+// bound to one repository and no selection callback resolves the ambiguity.
+func ambiguousLogoutProblem(target CredentialTarget, sessions []Session) error {
+	names := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		names = append(names, session.ClientID)
+	}
+	return problem.New(problem.Details{
+		Code:     problem.CodeInvalidInput,
+		Category: problem.CategoryUsage,
+		Field:    "GitHub App session selection",
+		Actual:   strings.Join(names, ", "),
+		Expected: "exactly one bound session or an explicit selection for " + target.Owner + "/" + target.Repository,
+		Rule:     "logout never silently picks one of several bound GitHub App classes",
+		Remediation: "run auth logout github from an interactive terminal to select the session, " +
+			"or remove the unwanted session with auth login followed by an explicit selection",
+	})
+}
+
 // Resolve returns a valid process-memory access token for exactly one
-// GitHub.com repository and verifies that the active App/user session can
-// access that repository. It never starts an interactive login.
+// GitHub.com repository and verifies that the selected App/user session can
+// access that repository. It never starts an interactive login. Session
+// selection is bound to the canonical repository identity: the bound sessions
+// of the repository are probed in deterministic client-ID order, otherwise
+// capability discovery selects the stored session whose GitHub App
+// installation covers the target and binds it additively.
 func (service *AuthService) Resolve(ctx context.Context, target CredentialTarget) (string, error) {
 	if err := service.contextError(ctx, "GitHub credential resolution"); err != nil {
 		return "", err
@@ -305,21 +621,319 @@ func (service *AuthService) Resolve(ctx context.Context, target CredentialTarget
 	if err != nil {
 		return "", err
 	}
-	session, err := service.store.LoadActive(ctx, target.Host)
+	bound, err := service.store.ListForRepository(ctx, target.Host, target.Owner, target.Repository)
 	if err != nil {
 		return "", sessionStoreProblem("load", err)
 	}
-	if err := validateSession(session, target.Host); err != nil {
+	token, outcome := service.probeSessions(ctx, bound, target, nil)
+	if outcome.matched {
+		return token, nil
+	}
+	return service.discoverToken(ctx, target)
+}
+
+// ResolveCapability returns a valid process-memory access token for exactly
+// one GitHub.com repository session whose GitHub App carries the requested
+// permission class, and verifies repository authorization as the terminal
+// fail-closed invariant of every selection path. Session selection is
+// capability-scoped: the stored bindings of the target repository are probed
+// in deterministic client-ID order and the first session that both covers the
+// repository and carries the capability wins; discovery over the remaining
+// stored sessions of the host binds a covering carrier additively. A
+// repository whose covering sessions all lack the class reports the named
+// capability-missing verdict — a configuration-class fact, never a genuine
+// infrastructure error and never a silent fallback to a wrong-class session.
+func (service *AuthService) ResolveCapability(
+	ctx context.Context,
+	target CredentialTarget,
+	capability port.CredentialCapability,
+) (string, error) {
+	if err := service.contextError(ctx, "GitHub credential resolution"); err != nil {
 		return "", err
 	}
-	token, err := service.accessToken(ctx, session)
+	target, err := service.validateTarget(target)
 	if err != nil {
 		return "", err
 	}
-	if err := service.ensureRepositoryAuthorization(ctx, session, token, target); err != nil {
-		return "", err
+	if !capability.Valid() {
+		return "", problem.New(problem.Details{
+			Code:        problem.CodeInvalidInput,
+			Category:    problem.CategoryUsage,
+			Field:       "credential capability",
+			Actual:      string(capability),
+			Expected:    "one of the governed provider permission classes",
+			Rule:        "capability-scoped session selection binds only governed permission classes",
+			Remediation: "select a governed credential capability",
+		})
 	}
-	return token.value, nil
+	bound, err := service.store.ListForRepository(ctx, target.Host, target.Owner, target.Repository)
+	if err != nil {
+		return "", sessionStoreProblem("load", err)
+	}
+	carries := func(ctx context.Context, session Session, token cachedToken) (bool, error) {
+		return service.sessionCarriesCapability(ctx, session, token, capability)
+	}
+	token, outcome := service.probeSessions(ctx, bound, target, carries)
+	if outcome.matched {
+		return token, nil
+	}
+	host, err := service.store.ListForHost(ctx, target.Host)
+	if err != nil {
+		return "", sessionStoreProblem("load", err)
+	}
+	if len(host) == 0 {
+		return "", sessionStoreProblem("load", errSessionNotFound)
+	}
+	token, outcome = service.probeSessions(ctx, host, target, carries)
+	if outcome.matched {
+		if err := service.store.BindRepository(
+			ctx, target.Host, target.Owner, target.Repository, outcome.session.ClientID,
+		); err != nil {
+			return "", sessionStoreProblem("bind", err)
+		}
+		return token, nil
+	}
+	if outcome.hardErr != nil {
+		return "", outcome.hardErr
+	}
+	if outcome.candidates > 0 && outcome.refreshFailures == outcome.candidates {
+		return "", oauthProblem("refresh_token_expired", "run auth login github again")
+	}
+	if outcome.sawCoverage {
+		return "", capabilitySessionMissingProblem(target, capability)
+	}
+	return "", repositoryCoverageProblem(target)
+}
+
+// capabilityProbeOutcome records the classified result of one probe pass over
+// an ordered candidate set. It mirrors the discovery probe classification: an
+// infrastructure failure is recorded as the hard error, a per-candidate
+// refresh failure is counted, a candidate without repository coverage is
+// skipped, and a covered candidate without the capability is skipped while
+// proving the capability-class fact.
+type capabilityProbeOutcome struct {
+	matched         bool
+	session         Session
+	candidates      int
+	refreshFailures int
+	sawCoverage     bool
+	hardErr         error
+}
+
+// sessionProbe is the per-candidate capability predicate of one probe pass.
+// A nil predicate probes coverage only; a non-nil predicate additionally
+// measures the candidate's app registration against the requested capability.
+type sessionProbe func(ctx context.Context, session Session, token cachedToken) (bool, error)
+
+// probeSessions probes the ordered candidates: refresh, repository coverage,
+// and — when a capability predicate is bound — the freshly measured app
+// registration of the candidate. The first candidate that covers the
+// repository and satisfies the predicate wins. The classification mirrors the
+// discovery probe: an infrastructure failure is recorded as the hard error, a
+// per-candidate refresh failure is counted, a candidate without repository
+// coverage is skipped, and a covered candidate without the capability is
+// skipped while proving the capability-class fact.
+func (service *AuthService) probeSessions(
+	ctx context.Context,
+	candidates []Session,
+	target CredentialTarget,
+	probe sessionProbe,
+) (string, capabilityProbeOutcome) {
+	ordered := append([]Session(nil), candidates...)
+	sort.Slice(ordered, func(left, right int) bool {
+		return ordered[left].ClientID < ordered[right].ClientID
+	})
+	outcome := capabilityProbeOutcome{}
+	for _, candidate := range ordered {
+		outcome.candidates++
+		token, err := service.accessToken(ctx, candidate)
+		if err != nil {
+			if value, ok := problem.As(err); ok && value.Category == problem.CategoryExternal {
+				if outcome.hardErr == nil {
+					outcome.hardErr = err
+				}
+			} else {
+				outcome.refreshFailures++
+			}
+			continue
+		}
+		if err := service.ensureRepositoryAuthorization(ctx, candidate, token, target); err != nil {
+			if errors.Is(err, errRepositoryNotCovered) {
+				continue
+			}
+			if outcome.hardErr == nil {
+				outcome.hardErr = err
+			}
+			continue
+		}
+		outcome.sawCoverage = true
+		if probe != nil {
+			carried, err := probe(ctx, candidate, token)
+			if err != nil {
+				if outcome.hardErr == nil {
+					outcome.hardErr = err
+				}
+				continue
+			}
+			if !carried {
+				continue
+			}
+		}
+		return token.value, capabilityProbeOutcome{matched: true, session: candidate}
+	}
+	return "", outcome
+}
+
+// sessionCarriesCapability reports whether the session's GitHub App carries
+// the requested permission class. The app registration is measured fresh per
+// token cycle and memoized exactly like the repository authorization, so the
+// capability classification of a session never outlives the credential that
+// measured it and is never persisted.
+func (service *AuthService) sessionCarriesCapability(
+	ctx context.Context,
+	session Session,
+	token cachedToken,
+	capability port.CredentialCapability,
+) (bool, error) {
+	key := sessionKey(session.Host, session.Account, session.ClientID)
+	service.mutex.Lock()
+	if cached, found := service.cards[key]; found && cached.expiresAt.Equal(token.expiresAt) {
+		service.mutex.Unlock()
+		return port.AppPermissionCarries(cached.registration.Permissions, string(capability)), nil
+	}
+	service.mutex.Unlock()
+	registration, err := service.sessionAppRegistration(ctx, session, token.value)
+	if err != nil {
+		return false, err
+	}
+	service.mutex.Lock()
+	service.cards[key] = cachedCard{registration: registration, expiresAt: token.expiresAt}
+	service.mutex.Unlock()
+	return port.AppPermissionCarries(registration.Permissions, string(capability)), nil
+}
+
+// sessionAppRegistration resolves the public registration of the session's
+// GitHub App through the installation surface the session token authorizes:
+// every installation returned through one session's user access token belongs
+// to the app that issued the token, so the first named slug is the session's
+// app identity.
+func (service *AuthService) sessionAppRegistration(ctx context.Context, session Session, token string) (appRegistrationResponse, error) {
+	installations := installationsResponse{}
+	if err := service.githubAPIRequest(ctx, http.MethodGet, "/user/installations?per_page=100", token, &installations); err != nil {
+		return appRegistrationResponse{}, err
+	}
+	slug := ""
+	for _, installation := range installations.Installations {
+		if strings.TrimSpace(installation.AppSlug) != "" {
+			slug = strings.TrimSpace(installation.AppSlug)
+			break
+		}
+	}
+	if slug == "" {
+		return appRegistrationResponse{}, oauthProblem(
+			"no_app_installation",
+			"verify the GitHub App session before capability-scoped credential selection",
+		)
+	}
+	registration := appRegistrationResponse{}
+	if err := service.githubAPIRequest(ctx, http.MethodGet, "/apps/"+url.PathEscape(slug), token, &registration); err != nil {
+		return appRegistrationResponse{}, err
+	}
+	if strings.TrimSpace(registration.Slug) == "" {
+		return appRegistrationResponse{}, oauthProblem(
+			"invalid_app_registration",
+			"report the malformed registration response before capability-scoped credential selection",
+		)
+	}
+	return registration, nil
+}
+
+// capabilitySessionMissingProblem is the named fail-closed verdict for a
+// repository whose covering sessions all lack the requested permission class.
+// The wrapped sentinel lets callers distinguish the configuration-class fact
+// from genuine infrastructure failures without changing the reported problem.
+func capabilitySessionMissingProblem(target CredentialTarget, capability port.CredentialCapability) error {
+	return problem.Wrap(problem.Details{
+		Code:     problem.CodeConfigurationUnavailable,
+		Category: problem.CategoryConfig,
+		Field:    "GitHub App session capability",
+		Actual:   string(capability),
+		Expected: "a GitHub App session covering " + target.Owner + "/" + target.Repository +
+			" whose app class carries the " + string(capability) + " permission",
+		Rule:        "capability-scoped session selection binds only an app class that carries the requested permission",
+		Remediation: "run auth login github with the GitHub App whose class carries the " + string(capability) + " permission",
+	}, port.ErrCapabilitySessionMissing)
+}
+
+// sortedPermissionNames projects the measured permission map onto a
+// deterministically sorted list of carried permission names.
+func sortedPermissionNames(permissions map[string]string) []string {
+	names := make([]string, 0, len(permissions))
+	for name := range permissions {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// discoverToken probes the stored sessions of the configured host in
+// deterministic client-ID and account order, selects the first session whose
+// GitHub App installation covers the target repository, binds it for later
+// resolutions, and returns its access token. Candidates whose refresh fails
+// are skipped; a candidate that does not cover the target is skipped; the
+// first infrastructure failure is reported when no candidate covers the
+// target.
+func (service *AuthService) discoverToken(ctx context.Context, target CredentialTarget) (string, error) {
+	sessions, err := service.store.ListForHost(ctx, target.Host)
+	if err != nil {
+		return "", sessionStoreProblem("load", err)
+	}
+	if len(sessions) == 0 {
+		return "", sessionStoreProblem("load", errSessionNotFound)
+	}
+	// Client IDs are unique per host scope by store construction, so the sort
+	// key is total and the probe order deterministic.
+	ordered := append([]Session(nil), sessions...)
+	sort.Slice(ordered, func(left, right int) bool {
+		return ordered[left].ClientID < ordered[right].ClientID
+	})
+	var hardErr error
+	tokenFailures := 0
+	for _, candidate := range ordered {
+		token, err := service.accessToken(ctx, candidate)
+		if err != nil {
+			if value, ok := problem.As(err); ok && value.Category == problem.CategoryExternal {
+				if hardErr == nil {
+					hardErr = err
+				}
+			} else {
+				tokenFailures++
+			}
+			continue
+		}
+		if err := service.ensureRepositoryAuthorization(ctx, candidate, token, target); err != nil {
+			if errors.Is(err, errRepositoryNotCovered) {
+				continue
+			}
+			if hardErr == nil {
+				hardErr = err
+			}
+			continue
+		}
+		if err := service.store.BindRepository(
+			ctx, target.Host, target.Owner, target.Repository, candidate.ClientID,
+		); err != nil {
+			return "", sessionStoreProblem("bind", err)
+		}
+		return token.value, nil
+	}
+	if hardErr != nil {
+		return "", hardErr
+	}
+	if tokenFailures == len(ordered) {
+		return "", oauthProblem("refresh_token_expired", "run auth login github again")
+	}
+	return "", repositoryCoverageProblem(target)
 }
 
 func (service *AuthService) requestDeviceAuthorization(
@@ -397,7 +1011,7 @@ func (service *AuthService) pollForTokens(
 }
 
 func (service *AuthService) accessToken(ctx context.Context, session Session) (cachedToken, error) {
-	key := sessionKey(session.Host, session.Account)
+	key := sessionKey(session.Host, session.Account, session.ClientID)
 	now := service.now()
 	service.mutex.Lock()
 	if cached, found := service.cached[key]; found && tokenUsable(cached, now) {
@@ -474,7 +1088,7 @@ func (service *AuthService) ensureRepositoryAuthorization(
 	token cachedToken,
 	target CredentialTarget,
 ) error {
-	authorizationKey := sessionKey(session.Host, session.Account) + "\x00" + target.Owner + "\x00" + target.Repository
+	authorizationKey := sessionKey(session.Host, session.Account, session.ClientID) + "\x00" + target.Owner + "\x00" + target.Repository
 	service.mutex.Lock()
 	expiresAt, authorized := service.authorized[authorizationKey]
 	service.mutex.Unlock()
@@ -523,14 +1137,22 @@ func (service *AuthService) repositoryIsInstalledAndAuthorized(
 			page++
 		}
 	}
-	return problem.New(problem.Details{
+	return repositoryCoverageProblem(target)
+}
+
+// repositoryCoverageProblem is the fail-closed verdict for a session whose
+// GitHub App installation does not cover the requested repository. The
+// wrapped sentinel lets capability discovery distinguish the coverage verdict
+// from infrastructure failures without changing the reported problem.
+func repositoryCoverageProblem(target CredentialTarget) error {
+	return problem.Wrap(problem.Details{
 		Code:        problem.CodeConfigurationInvalid,
 		Category:    problem.CategoryConfig,
 		Field:       "GitHub repository authorization",
 		Expected:    "a GitHub App installation and user access for " + target.Owner + "/" + target.Repository,
 		Rule:        "GitHub App credentials must be authorized for the exact remote repository",
 		Remediation: "install the GitHub App for the repository and authorize an account that can access it",
-	})
+	}, errRepositoryNotCovered)
 }
 
 func (service *AuthService) lookupAccount(ctx context.Context, token string) (string, error) {
@@ -573,7 +1195,7 @@ func (service *AuthService) oauthFormRequest(
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return oauthHTTPProblem(response.StatusCode)
+		return oauthHTTPProblem(response)
 	}
 	if err := decodeOAuthResponse(response.Body, target); err != nil {
 		return err
@@ -606,7 +1228,7 @@ func (service *AuthService) githubAPIRequest(
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return oauthHTTPProblem(response.StatusCode)
+		return oauthHTTPProblem(response)
 	}
 	return decodeOAuthResponse(response.Body, target)
 }
@@ -664,9 +1286,10 @@ func (service *AuthService) contextError(ctx context.Context, operation string) 
 }
 
 func (service *AuthService) forgetSession(session Session) {
-	key := sessionKey(session.Host, session.Account)
+	key := sessionKey(session.Host, session.Account, session.ClientID)
 	service.mutex.Lock()
 	delete(service.cached, key)
+	delete(service.cards, key)
 	service.dropAuthorizationsForSession(key)
 	service.mutex.Unlock()
 }
@@ -686,30 +1309,26 @@ func validateClientID(value string) (string, error) {
 			Code:        problem.CodeConfigurationInvalid,
 			Category:    problem.CategoryConfig,
 			Field:       "GitHub App client ID",
-			Expected:    "a non-empty GIT_GOVERNANCE_GITHUB_APP_CLIENT_ID environment variable",
+			Expected:    "a non-empty public GitHub App client ID",
 			Rule:        "GitHub App Device Flow requires a public GitHub App client ID",
-			Remediation: "set the public client ID outside the repository and retry auth login github",
+			Remediation: "enter the public GitHub App client ID when auth login github prompts for it",
 		})
 	}
 	return value, nil
 }
 
-func validateSession(session Session, expectedHost string) error {
-	if !strings.EqualFold(strings.TrimSpace(session.Host), expectedHost) ||
-		strings.TrimSpace(session.Account) == "" ||
-		strings.TrimSpace(session.ClientID) == "" ||
-		strings.TrimSpace(session.RefreshToken) == "" ||
-		session.RefreshTokenExpiresAt.IsZero() {
-		return problem.New(problem.Details{
-			Code:        problem.CodeConfigurationInvalid,
-			Category:    problem.CategoryConfig,
-			Field:       "GitHub App session",
-			Expected:    "a complete protected refresh session for " + expectedHost,
-			Rule:        "GitHub App sessions must be host-bound, complete, and stored securely",
-			Remediation: "run auth logout github, then run auth login github again",
-		})
+// validateLoginRepository validates the optional login repository binding. A
+// complete target must address the configured host; a partially filled target
+// is rejected instead of silently ignored.
+func (service *AuthService) validateLoginRepository(repository CredentialTarget) (CredentialTarget, bool, error) {
+	if repository.Host == "" && repository.Owner == "" && repository.Repository == "" {
+		return CredentialTarget{}, false, nil
 	}
-	return nil
+	validated, err := service.validateTarget(repository)
+	if err != nil {
+		return CredentialTarget{}, false, err
+	}
+	return validated, true, nil
 }
 
 func validateStoredSession(session Session) error {
@@ -742,14 +1361,38 @@ func sessionStatus(session Session, now time.Time) SessionStatus {
 	return SessionStatus{
 		Host:                  session.Host,
 		Account:               session.Account,
+		ClientID:              session.ClientID,
 		Source:                secretStoreSourceLabel,
 		RefreshTokenExpiresAt: session.RefreshTokenExpiresAt,
 		RefreshState:          state,
 	}
 }
 
-func sessionKey(host, account string) string {
-	return strings.ToLower(strings.TrimSpace(host)) + "\x00" + strings.ToLower(strings.TrimSpace(account))
+func sessionKey(host, account, clientID string) string {
+	return normalizeHost(host) + "\x00" + strings.ToLower(strings.TrimSpace(account)) + "\x00" + strings.TrimSpace(clientID)
+}
+
+func sessionScopeKey(host, clientID string) string {
+	return normalizeHost(host) + "\x00" + strings.TrimSpace(clientID)
+}
+
+// repositoryScopeKey is the canonical tenant key for session selection. It is
+// derived from the repository identity of the selected remote, never from a
+// local filesystem path, so repository moves and additional clones keep the
+// same binding.
+func repositoryScopeKey(host, owner, repository string) string {
+	return normalizeHost(host) + "\x00" +
+		strings.ToLower(strings.TrimSpace(owner)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(repository))
+}
+
+func nativeSessionScope(host, clientID string) string {
+	digest := sha256.Sum256([]byte(strings.TrimSpace(clientID)))
+	return normalizeHost(host) + "." + hex.EncodeToString(digest[:])
+}
+
+func normalizeHost(host string) string {
+	return strings.ToLower(strings.TrimSpace(host))
 }
 
 func waitForContext(ctx context.Context, duration time.Duration) error {
@@ -822,16 +1465,93 @@ func oauthNetworkProblem(cause error) error {
 	}, cause)
 }
 
-func oauthHTTPProblem(status int) error {
+// oauthHTTPProblem classifies a non-success auth HTTP response and surfaces
+// the provider's own failure reason in the non-sensitive diagnostic field.
+// No redaction occurs: the request is secret-free by construction and the
+// credential is header-isolated, so the provider diagnostic text cannot carry
+// secrets. Canonical rationale:
+// docs/conventions/hosting-platforms/github/workflows/provider-error-diagnostics.md
+func oauthHTTPProblem(response *http.Response) error {
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
 	return problem.New(problem.Details{
 		Code:        problem.CodeConfigurationInvalid,
 		Category:    problem.CategoryConfig,
 		Field:       "GitHub App authentication",
 		Actual:      http.StatusText(status),
+		Diagnostic:  oauthErrorDiagnostic(response),
 		Expected:    "a successful GitHub App response",
 		Rule:        "GitHub App authentication must complete without an HTTP authorization error",
 		Remediation: "check the GitHub App installation, client ID, and account authorization",
 	})
+}
+
+// oauthErrorDiagnostic projects the provider's own failure reason from a
+// non-success auth HTTP response: the OAuth error body (`error` joined with
+// `error_description`), the REST error envelope (`message` joined with
+// `errors[].message`), or the raw text for non-JSON bodies, length-bounded.
+// No redaction occurs: the channel is secret-free by construction. Canonical
+// rationale:
+// docs/conventions/hosting-platforms/github/workflows/provider-error-diagnostics.md
+func oauthErrorDiagnostic(response *http.Response) string {
+	if response == nil || response.Body == nil {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, lifecycleDiagnosticMaxBytes+1))
+	if err != nil {
+		return ""
+	}
+	truncated := len(body) > lifecycleDiagnosticMaxBytes
+	if truncated {
+		body = body[:lifecycleDiagnosticMaxBytes]
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return ""
+	}
+	var envelope struct {
+		Message string `json:"message"`
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if err := json.Unmarshal([]byte(text), &envelope); err == nil {
+		if envelope.Error != "" || envelope.ErrorDescription != "" {
+			parts := make([]string, 0, 2)
+			if reason := strings.TrimSpace(envelope.Error); reason != "" {
+				parts = append(parts, reason)
+			}
+			if description := strings.TrimSpace(envelope.ErrorDescription); description != "" {
+				parts = append(parts, description)
+			}
+			if len(parts) == 0 {
+				return ""
+			}
+			text = strings.Join(parts, " — ")
+		} else {
+			messages := make([]string, 0, len(envelope.Errors)+1)
+			if message := strings.TrimSpace(envelope.Message); message != "" {
+				messages = append(messages, message)
+			}
+			for _, entry := range envelope.Errors {
+				if message := strings.TrimSpace(entry.Message); message != "" {
+					messages = append(messages, message)
+				}
+			}
+			if len(messages) == 0 {
+				return ""
+			}
+			text = strings.Join(messages, "; ")
+		}
+	}
+	if truncated {
+		text += " …[truncated]"
+	}
+	return text
 }
 
 func waitProblem(cause error) error {

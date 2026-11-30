@@ -4,16 +4,19 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/application/workflow"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/hotfix"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
 	"github.com/spf13/cobra"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/application/ticketalloc"
+	"github.com/t33n-software/git-governance/internal/application/workflow"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/hotfix"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/releaserequest"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func newWorkflowCommand(application *application) *cobra.Command {
@@ -26,6 +29,9 @@ func newWorkflowCommand(application *application) *cobra.Command {
 		newHotfixWorkflowCommand(application),
 		newReleaseWorkflowCommand(application),
 		newCleanupWorkflowCommand(application),
+		newBootstrapWorkflowCommand(application),
+		newWorktreeCommand(application),
+		newBranchHygieneCommand(application),
 	)
 	return command
 }
@@ -38,6 +44,7 @@ func newTicketWorkflowCommand(application *application) *cobra.Command {
 	command.AddCommand(
 		newTicketStartCommand(application),
 		newTicketPublishCommand(application),
+		newTicketInventoryCommand(application),
 	)
 	return command
 }
@@ -134,38 +141,131 @@ func newTicketStartCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&familyRaw, "family", "", "regular ticket branch family")
-	command.Flags().StringVar(&keyRaw, "key", "", "ticket key")
-	command.Flags().StringVar(&numberRaw, "ticket", "", "ticket number")
-	command.Flags().StringVar(&slugRaw, "slug", "", "kebab-case branch description")
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerBranchFamilyFlag(command, &familyRaw, "for a regular ticket branch")
+	registerTicketKeyFlag(command, &keyRaw)
+	registerTicketNumberFlag(command, &numberRaw)
+	registerSlugFlag(command, &slugRaw, "slug", "")
 	command.Flags().BoolVar(&createScratch, "scratch", false, "create a private scratch branch")
-	command.Flags().StringVar(&scratchSlug, "scratch-slug", "", "optional scratch branch slug")
+	registerSlugFlag(command, &scratchSlug, "scratch-slug", "for the private scratch branch (optional)")
 	return command
 }
 
-func newTicketPublishCommand(application *application) *cobra.Command {
-	var (
-		branchRaw         string
-		baseRaw           string
-		scratchTargetRaw  string
-		scratchMessageRaw string
-		scratchFamilyRaw  string
-		scratchSubjectRaw string
-		push              bool
-		createPullRequest bool
-		draft             bool
-		resume            bool
-	)
+func newTicketInventoryCommand(application *application) *cobra.Command {
+	var keyRaw string
 	command := &cobra.Command{
-		Use:   "publish",
-		Short: "Validate, synchronize, optionally push, and prepare a ticket pull request",
+		Use:   "inventory",
+		Short: "Inventory allocated ticket numbers and the next free number of one ticket key",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
 			}
-			name, err := currentOrSpecified(command.Context(), services, branchRaw, repository)
+			key, err := application.resolveKey(command.Context(), services, keyRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("ticket key", key.String())
+			if !application.options.dryRun {
+				if err := services.git.Fetch(command.Context(), repository); err != nil {
+					return err
+				}
+			}
+			allocation, err := services.allocation.Inventory(command.Context(), repository, key)
+			if err != nil {
+				return err
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.ticket.inventory",
+				Summary: application.withInteractiveFetchSummary(
+					"Ticket allocation inventory completed.",
+					repository.Remote,
+					!application.options.dryRun,
+				),
+				Fields: map[string]string{
+					"key":      allocation.Key,
+					"nextFree": allocation.NextFree,
+					"surfaces": surfacesSummary(allocation.Surfaces),
+				},
+				Data: allocation,
+			})
+		}),
+	}
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerTicketKeyFlag(command, &keyRaw)
+	return command
+}
+
+// surfacesSummary renders the per-surface allocation scan states in the
+// compact semicolon-separated report form.
+func surfacesSummary(surfaces []ticketalloc.SurfaceStatus) string {
+	parts := make([]string, 0, len(surfaces))
+	for _, surface := range surfaces {
+		entry := surface.Surface + "=" + surface.State
+		if surface.Reason != "" {
+			entry += " (" + surface.Reason + ")"
+		}
+		parts = append(parts, entry)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func newTicketPublishCommand(application *application) *cobra.Command {
+	var (
+		branchRaw                string
+		baseRaw                  string
+		scratchTargetRaw         string
+		scratchFamilyRaw         string
+		scratchSubjectRaw        string
+		scratchBodyFileRaw       string
+		scratchFootersRaw        []string
+		scratchBreakingRaw       bool
+		scratchBreakingImpactRaw string
+		bodyFile                 string
+		push                     bool
+		createPullRequest        bool
+		draft                    bool
+		resume                   bool
+	)
+	command := &cobra.Command{
+		Use:   "publish",
+		Short: "Validate, synchronize, optionally push, and prepare a ticket pull request",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			services := application.services()
+			scratchBody, err := resolveMessageFile(scratchBodyFileRaw, "commit-body-file")
+			if err != nil {
+				return err
+			}
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			// Resume contract: --resume never takes a branch input; a supplied
+			// --branch is rejected fail-closed and the branch is derived from
+			// the paused rebase state. See
+			// docs/conventions/branches/resume-branch-derivation.md.
+			if resume && command.Flags().Changed("branch") {
+				return invalidOption("branch", branchRaw, "omitted; --resume derives the branch from the paused rebase state")
+			}
+			var name branch.BranchName
+			if resume {
+				name, err = resumeBranch(command.Context(), services, repository)
+			} else {
+				name, err = currentOrSpecified(command.Context(), services, branchRaw, repository)
+			}
 			if err != nil {
 				return err
 			}
@@ -191,10 +291,14 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 				inputs.add("official ticket branch", target.String())
 				message, err := application.resolveScratchMergeMessage(
 					command.Context(),
-					scratchMessageRaw,
+					repository,
+					target,
 					scratchFamilyRaw,
 					scratchSubjectRaw,
-					target,
+					scratchBody,
+					scratchBreakingRaw,
+					scratchBreakingImpactRaw,
+					scratchFootersRaw,
 				)
 				if err != nil {
 					return err
@@ -202,8 +306,8 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 				scratchMessage = &message
 				inputs.add("squash commit family", message.Header().Type().String())
 				inputs.add("squash commit description", message.Header().Subject())
-			} else if scratchTargetRaw != "" || scratchMessageRaw != "" || scratchFamilyRaw != "" || scratchSubjectRaw != "" {
-				return invalidOption("scratch transfer", "configured", "--target, --message, --type, and --subject are only supported when publishing from scratch")
+			} else if scratchTargetRaw != "" || scratchFamilyRaw != "" || scratchSubjectRaw != "" || scratchBodyFileRaw != "" || len(scratchFootersRaw) > 0 || scratchBreakingRaw || scratchBreakingImpactRaw != "" {
+				return invalidOption("scratch transfer", "configured", "--target, --type, --subject, --commit-body-file, --commit-footer, --commit-breaking, and --commit-breaking-description are only supported when publishing from scratch")
 			}
 			base, err := parseBase(baseRaw, repository.Remote)
 			if err != nil {
@@ -215,7 +319,7 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 			if resume && application.options.dryRun {
 				return invalidOption("resume", "true", "a non-dry-run invocation")
 			}
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			label := "Publish ticket workflow"
@@ -256,6 +360,7 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 						Branch:     scratchMerge.Target,
 						Base:       base,
 						Draft:      draft,
+						Body:       body,
 					})
 					if err == nil {
 						result.ScratchMerge = &scratchMerge
@@ -266,6 +371,7 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 						Branch:     name,
 						Base:       base,
 						Draft:      draft,
+						Body:       body,
 					})
 				}
 			} else {
@@ -276,6 +382,7 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 					ScratchTarget:  scratchTarget,
 					ScratchMessage: scratchMessage,
 					Draft:          draft,
+					Body:           body,
 					DryRun:         application.options.dryRun,
 				})
 			}
@@ -297,6 +404,7 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 						Branch:     *scratchTarget,
 						Base:       base,
 						Draft:      draft,
+						Body:       body,
 						DryRun:     application.options.dryRun,
 					})
 					if err == nil {
@@ -361,13 +469,14 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 			case services.tickets.HasPullRequestPublisher():
 				fields["pullRequestPublication"] = "not requested"
 			default:
-				fields["pullRequestPublication"] = "intent-only; no hosting-provider adapter is configured"
+				fields["pullRequestPublication"] = application.pullRequestPublicationIntentCause()
 			}
 			if result.ScratchMerge != nil {
 				fields["scratchBranch"] = result.ScratchMerge.Source.String()
 				fields["squashMerged"] = boolString(result.ScratchMerge.Committed)
 				fields["squashCommit"] = result.ScratchMerge.Message.Header().String()
 			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			addQualityFields(fields, result)
 			return application.report(command, port.Report{
 				Operation: "workflow.ticket.publish",
@@ -381,12 +490,16 @@ func newTicketPublishCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "ticket branch; defaults to the current branch")
-	command.Flags().StringVar(&baseRaw, "base", "", "explicit base for hotfix ticket publication")
-	command.Flags().StringVar(&scratchTargetRaw, "target", "", "optional local official target when publishing from scratch")
-	command.Flags().StringVar(&scratchFamilyRaw, "type", "", "commit family for a scratch squash transfer")
-	command.Flags().StringVar(&scratchSubjectRaw, "subject", "", "commit description for a scratch squash transfer")
-	command.Flags().StringVar(&scratchMessageRaw, "message", "", "complete commit message compatibility input for a scratch squash transfer")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "ticket branch; defaults to the current branch; rejected with --resume, which derives the branch from the paused rebase state")
+	registerBaseFlag(command, &baseRaw, "for hotfix ticket publication")
+	registerBranchReferenceFlag(command, &scratchTargetRaw, "target", "optional local official target when publishing from scratch")
+	registerCommitTypeFlag(command, &scratchFamilyRaw, "for a scratch squash transfer")
+	registerSubjectFlag(command, &scratchSubjectRaw, "subject", "for a scratch squash transfer")
+	registerBodyFileFlag(command, &scratchBodyFileRaw, "commit-body-file", "for a scratch squash transfer (mandatory, documents the discarded experiment paths)")
+	registerFooterFlag(command, &scratchFootersRaw, "commit-footer", "for a scratch squash transfer")
+	command.Flags().BoolVar(&scratchBreakingRaw, "commit-breaking", false, "mark an incompatible public contract change in the scratch squash transfer commit")
+	registerBreakingDescriptionFlag(command, &scratchBreakingImpactRaw, "commit-breaking-description", "for the scratch squash transfer commit")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the branch after validation")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -613,10 +726,10 @@ func newHotfixWorkflowCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	start.Flags().StringVar(&keyRaw, "key", "", "ticket key")
-	start.Flags().StringVar(&numberRaw, "ticket", "", "ticket number")
-	start.Flags().StringVar(&slugRaw, "slug", "", "kebab-case hotfix description")
-	start.Flags().StringVar(&affectedRaw, "affected-line", "", "main, release/<semver>, or support/<major.minor>")
+	registerTicketKeyFlag(start, &keyRaw)
+	registerTicketNumberFlag(start, &numberRaw)
+	registerSlugFlag(start, &slugRaw, "slug", "for the hotfix branch")
+	registerAffectedLineFlag(start, &affectedRaw)
 	command.AddCommand(
 		start,
 		newHotfixValidateRecordCommand(application),
@@ -683,8 +796,8 @@ func newHotfixValidateRecordCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "hotfix branch; defaults to the current branch")
-	command.Flags().StringVar(&recordRaw, "record", "", "repository-relative hotfix release record; defaults to the ticket record path")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "hotfix branch; defaults to the current branch")
+	registerRecordFlag(command, &recordRaw)
 	return command
 }
 
@@ -726,8 +839,8 @@ func newHotfixVerifyMergeCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "merged hotfix branch; defaults to the current branch")
-	command.Flags().StringVar(&recordRaw, "record", "", "repository-relative hotfix release record; defaults to the ticket record path")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "merged hotfix branch; defaults to the current branch")
+	registerRecordFlag(command, &recordRaw)
 	return command
 }
 
@@ -771,8 +884,8 @@ func newHotfixVerifyDeliveryCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "merged hotfix branch; defaults to the current branch")
-	command.Flags().StringVar(&recordRaw, "record", "", "repository-relative hotfix release record; defaults to the ticket record path")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "merged hotfix branch; defaults to the current branch")
+	registerRecordFlag(command, &recordRaw)
 	return command
 }
 
@@ -801,6 +914,7 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 	var (
 		branchRaw         string
 		affectedRaw       string
+		bodyFile          string
 		push              bool
 		createPullRequest bool
 		draft             bool
@@ -811,6 +925,10 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 		Short: "Validate, publish, and prepare a pull request for a hotfix",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -835,7 +953,7 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 			if resume && application.options.dryRun {
 				return invalidOption("resume", "true", "a non-dry-run invocation")
 			}
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			label := "Publish hotfix"
@@ -858,6 +976,7 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 					Branch:     name,
 					Base:       &base,
 					Draft:      draft,
+					Body:       body,
 				})
 			} else {
 				result, err = services.tickets.PublishTicket(command.Context(), workflow.PublishTicketRequest{
@@ -865,6 +984,7 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 					Branch:     name,
 					Base:       &base,
 					Draft:      draft,
+					Body:       body,
 					DryRun:     application.options.dryRun,
 				})
 			}
@@ -891,6 +1011,7 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 				"pullRequestTitle":     result.PullRequest.Title,
 				"publishedPullRequest": result.PublishedURL,
 			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			addQualityFields(fields, result)
 			return application.report(command, port.Report{
 				Operation: "workflow.hotfix.publish",
@@ -904,8 +1025,9 @@ func newHotfixPublishCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "hotfix branch; defaults to the current branch")
-	command.Flags().StringVar(&affectedRaw, "affected-line", "", "main, release/<semver>, or support/<major.minor>")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "hotfix branch; defaults to the current branch")
+	registerAffectedLineFlag(command, &affectedRaw)
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the hotfix branch after validation")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -920,6 +1042,7 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 		commitID          string
 		slugRaw           string
 		branchRaw         string
+		bodyFile          string
 		push              bool
 		createPullRequest bool
 		draft             bool
@@ -930,6 +1053,10 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 		Short: "Forward-port or backport one reviewed hotfix commit",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -937,7 +1064,7 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 			if resume && application.options.dryRun {
 				return invalidOption("resume", "true", "a non-dry-run invocation")
 			}
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			if resume && sourceRaw == "" {
@@ -978,6 +1105,7 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 					TargetLine: target,
 					Branch:     propagationBranch,
 					Draft:      draft,
+					Body:       body,
 				})
 				if err != nil {
 					return err
@@ -993,6 +1121,17 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 				); err != nil {
 					return err
 				}
+				fields := map[string]string{
+					"source":               source.String(),
+					"target":               target.String(),
+					"branch":               result.Branch.Name.String(),
+					"cherryPicked":         boolString(result.CherryPicked),
+					"pushed":               boolString(result.Publication.Pushed),
+					"pullRequestSource":    result.Publication.PullRequest.Source.String(),
+					"pullRequestTarget":    result.Publication.PullRequest.Target.String(),
+					"publishedPullRequest": result.Publication.PublishedURL,
+				}
+				addIntegrationLineReturnFields(fields, result.Publication.IntegrationLineReturn)
 				return application.report(command, port.Report{
 					Operation: "workflow.hotfix.propagate",
 					Summary: application.withInteractiveFetchSummary(
@@ -1000,17 +1139,8 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 						repository.Remote,
 						true,
 					),
-					Fields: map[string]string{
-						"source":               source.String(),
-						"target":               target.String(),
-						"branch":               result.Branch.Name.String(),
-						"cherryPicked":         boolString(result.CherryPicked),
-						"pushed":               boolString(result.Publication.Pushed),
-						"pullRequestSource":    result.Publication.PullRequest.Source.String(),
-						"pullRequestTarget":    result.Publication.PullRequest.Target.String(),
-						"publishedPullRequest": result.Publication.PublishedURL,
-					},
-					Data: result.Publication.PullRequest,
+					Fields: fields,
+					Data:   result.Publication.PullRequest,
 				})
 			}
 			commitID, err = application.resolveReviewedCommit(command.Context(), commitID)
@@ -1040,6 +1170,7 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 				CommitID:   commitID,
 				Slug:       slug,
 				Draft:      draft,
+				Body:       body,
 				DryRun:     application.options.dryRun,
 			})
 			if err != nil {
@@ -1056,6 +1187,17 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 			); err != nil {
 				return err
 			}
+			fields := map[string]string{
+				"source":               source.String(),
+				"target":               target.String(),
+				"branch":               result.Branch.Name.String(),
+				"cherryPicked":         boolString(result.CherryPicked),
+				"pushed":               boolString(result.Publication.Pushed),
+				"pullRequestSource":    result.Publication.PullRequest.Source.String(),
+				"pullRequestTarget":    result.Publication.PullRequest.Target.String(),
+				"publishedPullRequest": result.Publication.PublishedURL,
+			}
+			addIntegrationLineReturnFields(fields, result.Publication.IntegrationLineReturn)
 			return application.report(command, port.Report{
 				Operation: "workflow.hotfix.propagate",
 				Summary: application.withInteractiveFetchSummary(
@@ -1063,25 +1205,17 @@ func newHotfixPropagateCommand(application *application) *cobra.Command {
 					repository.Remote,
 					fetchCompleted(result.Branch.DryRun, result.Branch.Plan) || !result.Publication.DryRun,
 				),
-				Fields: map[string]string{
-					"source":               source.String(),
-					"target":               target.String(),
-					"branch":               result.Branch.Name.String(),
-					"cherryPicked":         boolString(result.CherryPicked),
-					"pushed":               boolString(result.Publication.Pushed),
-					"pullRequestSource":    result.Publication.PullRequest.Source.String(),
-					"pullRequestTarget":    result.Publication.PullRequest.Target.String(),
-					"publishedPullRequest": result.Publication.PublishedURL,
-				},
-				Data: result.Publication.PullRequest,
+				Fields: fields,
+				Data:   result.Publication.PullRequest,
 			})
 		}),
 	}
-	command.Flags().StringVar(&sourceRaw, "source", "", "hotfix source branch; defaults to the current branch")
-	command.Flags().StringVar(&targetRaw, "target-line", "", "main, develop, release/<semver>, or support/<major.minor>")
-	command.Flags().StringVar(&commitID, "commit", "", "reviewed source commit SHA")
-	command.Flags().StringVar(&slugRaw, "slug", "", "optional kebab-case propagation branch description")
-	command.Flags().StringVar(&branchRaw, "branch", "", "generated propagation branch; required with --resume")
+	registerBranchReferenceFlag(command, &sourceRaw, "source", "hotfix source branch; defaults to the current branch")
+	registerTargetLineFlag(command, &targetRaw)
+	registerCommitSHAFlag(command, &commitID)
+	registerSlugFlag(command, &slugRaw, "slug", "for the propagation branch (optional)")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "generated propagation branch; required with --resume")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the propagation branch after validation")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -1224,11 +1358,11 @@ func newHotfixPropagateManifestCommand(application *application) *cobra.Command 
 			})
 		}),
 	}
-	command.Flags().StringVar(&sourceRaw, "source", "", "hotfix source branch; defaults to the current branch")
-	command.Flags().StringVar(&targetRaw, "target-line", "", "declared develop, release/<semver>, or support/<major.minor> target")
-	command.Flags().StringVar(&recordRaw, "record", "", "repository-relative hotfix release record; defaults to the ticket record path")
-	command.Flags().StringVar(&slugRaw, "slug", "", "optional kebab-case propagation branch description")
-	command.Flags().StringVar(&branchRaw, "branch", "", "generated fix branch; required with --resume")
+	registerBranchReferenceFlag(command, &sourceRaw, "source", "hotfix source branch; defaults to the current branch")
+	registerManifestTargetLineFlag(command, &targetRaw)
+	registerRecordFlag(command, &recordRaw)
+	registerSlugFlag(command, &slugRaw, "slug", "for the propagation branch (optional)")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "generated fix branch; required with --resume")
 	command.Flags().BoolVar(&resume, "resume", false, "continue a manually resolved manifest cherry-pick")
 	command.Flags().BoolVar(&publish, "publish", false, "publish only through the dedicated server-side hotfix propagation publisher")
 	return command
@@ -1237,9 +1371,11 @@ func newHotfixPropagateManifestCommand(application *application) *cobra.Command 
 func manifestPropagationFields(result workflow.PropagateHotfixManifestResult, resumed bool) map[string]string {
 	pushed := "false"
 	publishedPullRequest := ""
+	var integrationLineReturn *workflow.IntegrationLineReturn
 	if result.Publication != nil {
 		pushed = boolString(result.Publication.Pushed)
 		publishedPullRequest = result.Publication.PublishedURL
+		integrationLineReturn = result.Publication.IntegrationLineReturn
 	}
 	fields := map[string]string{
 		"source":               result.Record.ExpectedSource().String(),
@@ -1252,6 +1388,7 @@ func manifestPropagationFields(result workflow.PropagateHotfixManifestResult, re
 		"resumed":              boolString(resumed),
 		"dryRun":               boolString(result.DryRun),
 	}
+	addIntegrationLineReturnFields(fields, integrationLineReturn)
 	if result.Quality != nil {
 		fields["qualityStatus"] = string(result.Quality.Status)
 		fields["qualityDetail"] = result.Quality.Detail
@@ -1262,6 +1399,35 @@ func manifestPropagationFields(result workflow.PropagateHotfixManifestResult, re
 func (application *application) hotfixManifestPublisherEnabled() bool {
 	return application.runtime.HotfixPropagationPublisherEnabled != nil &&
 		application.runtime.HotfixPropagationPublisherEnabled()
+}
+
+func (application *application) protectedLineRequestControllerEnabled() bool {
+	return application.runtime.GitHubWorkflowTokenEnabled != nil &&
+		application.runtime.GitHubWorkflowTokenEnabled() &&
+		application.runtime.GitHubWorkflowToken != nil &&
+		strings.TrimSpace(application.runtime.GitHubWorkflowToken()) != ""
+}
+
+func protectedLineRequestControllerUnavailable() error {
+	return problem.New(problem.Details{
+		Code:        problem.CodeConfigurationUnavailable,
+		Category:    problem.CategoryConfig,
+		Field:       "protected-line request controller",
+		Expected:    "the designated GitHub Actions request, execution, or finalizer job with an ephemeral job token",
+		Rule:        "protected-line requests and execution are authorized only by their separate server-side controllers",
+		Remediation: "use the protected release-request, release-execution, or recovery workflow instead of a local CLI invocation",
+	})
+}
+
+func protectedLineDirectDispatchDisabled() error {
+	return problem.New(problem.Details{
+		Code:        problem.CodeConfigurationUnavailable,
+		Category:    problem.CategoryGovernance,
+		Field:       "protected-line executor dispatch",
+		Expected:    "a durable request authorized by the protected release-request controller",
+		Rule:        "normal protected-line execution cannot be dispatched directly from a local CLI invocation",
+		Remediation: "request the release or support line through the protected release-control workflow",
+	})
 }
 
 func hotfixManifestPublisherUnavailable() error {
@@ -1281,6 +1447,9 @@ func newReleaseWorkflowCommand(application *application) *cobra.Command {
 		Short: "Cut and reconcile governed release lines",
 	}
 	command.AddCommand(
+		newReleaseRequestCommand(application),
+		newReleaseExecuteRequestCommand(application),
+		newReleaseFinalizeRequestCommand(application),
 		newReleaseCutCommand(application),
 		newReleaseStabilizeCommand(application),
 		newReleasePublishStabilizationCommand(application),
@@ -1336,7 +1505,7 @@ func newCleanupWorkflowCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "local scratch branch; defaults to the current branch")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "local scratch branch; defaults to the current branch")
 	return command
 }
 
@@ -1346,6 +1515,514 @@ func addQualityFields(fields map[string]string, result workflow.PublishTicketRes
 	if result.PostMutationQuality != nil {
 		fields["postMutationQualityStatus"] = string(result.PostMutationQuality.Status)
 		fields["postMutationQualityDetail"] = result.PostMutationQuality.Detail
+	}
+}
+
+// addIntegrationLineReturnFields renders the post-publication workspace
+// transition back to the develop integration line. A nil transition means the
+// current context never performs it (for example server-side controllers) and
+// keeps the report surface unchanged.
+func addIntegrationLineReturnFields(fields map[string]string, transition *workflow.IntegrationLineReturn) {
+	if transition == nil {
+		return
+	}
+	fields["integrationLine"] = transition.Branch.String()
+	fields["integrationLineReturn"] = string(transition.Status)
+	if transition.Detail != "" {
+		fields["integrationLineReturnDetail"] = transition.Detail
+	}
+	if transition.Refresh != "" {
+		fields["integrationLineRefresh"] = string(transition.Refresh)
+	}
+	if transition.RefreshDetail != "" {
+		fields["integrationLineRefreshDetail"] = transition.RefreshDetail
+	}
+}
+
+func newBootstrapWorkflowCommand(application *application) *cobra.Command {
+	var (
+		keyRaw     string
+		numberRaw  string
+		stagePaths []string
+		push       bool
+	)
+	command := &cobra.Command{
+		Use:   "bootstrap",
+		Short: "Birth an unborn repository under the governed lifecycle",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			key, err := application.resolveKey(command.Context(), services, keyRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("ticket key", key.String())
+			number, err := application.resolveNumber(command.Context(), numberRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("ticket number", number.String())
+			id := ticket.NewID(key, number)
+			if len(stagePaths) > 0 {
+				inputs.add("stage paths", strings.Join(stagePaths, ", "))
+			}
+			inputs.add("publish shared lines", boolString(push))
+			if err := application.confirmMutation(
+				command.Context(),
+				"Bootstrap repository",
+				"Create the signed genesis commit on main, create develop from the same revision, and install the hook boundary?",
+			); err != nil {
+				return err
+			}
+			// The global --timeout stays an explicit upper bound: when the
+			// caller passes it, it caps the derived genesis mutation budget;
+			// otherwise the budget derives from the preflight corpus size.
+			var mutationTimeout time.Duration
+			if command.Flags().Changed("timeout") {
+				mutationTimeout = application.options.timeout
+			}
+			result, err := services.bootstrap.Bootstrap(command.Context(), workflow.BootstrapRequest{
+				Repository:      repository,
+				Ticket:          id,
+				StagePaths:      stagePaths,
+				Push:            push,
+				DryRun:          application.options.dryRun,
+				MutationTimeout: mutationTimeout,
+			})
+			if err != nil {
+				return err
+			}
+			published := false
+			if push && !result.DryRun {
+				confirmed := true
+				if application.promptAvailable() && !application.options.yes {
+					confirmed, err = application.prompt().Confirm(command.Context(), port.ConfirmRequest{
+						Label: "Publish shared lines",
+						Description: "Push the born shared lines main and develop to " + repository.Remote +
+							"? This is the governed remote birth of the repository.",
+						Default: true,
+					})
+					if err != nil {
+						return err
+					}
+				}
+				if confirmed {
+					if err := services.bootstrap.PublishBornLines(command.Context(), repository); err != nil {
+						return err
+					}
+					published = true
+				}
+			}
+			summary := "Repository bootstrap completed."
+			if result.DryRun {
+				summary = "Repository bootstrap plan generated."
+			} else if published {
+				summary = "Repository bootstrap and publication completed."
+			}
+			fields := map[string]string{
+				"ticket":    id.String(),
+				"published": boolString(published),
+				"dryRun":    boolString(result.DryRun),
+				"plan":      bootstrapPlanText(result.Plan),
+			}
+			var data any
+			if !result.DryRun {
+				fields["revision"] = result.Record.Revision
+				fields["refs"] = strings.Join(result.Record.Refs, ", ")
+				fields["signatureVerified"] = boolString(result.Record.SignatureVerified)
+				fields["policySnapshot"] = result.Record.PolicySnapshot
+				fields["actor"] = result.Record.Actor
+				fields["createdAt"] = result.Record.CreatedAt.Format(time.RFC3339)
+				data = result.Record
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.bootstrap",
+				Summary:   summary,
+				Fields:    fields,
+				Data:      data,
+			})
+		}),
+	}
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerTicketKeyFlag(command, &keyRaw)
+	registerTicketNumberFlag(command, &numberRaw)
+	registerStageFlag(command, &stagePaths)
+	command.Flags().BoolVar(&push, "push", false, "push the born shared lines main and develop after the local genesis (separately confirmed; requires a bound remote)")
+	command.AddCommand(
+		newBootstrapRecoverCommand(application),
+		newBootstrapPublishCommand(application),
+	)
+	return command
+}
+
+func newBootstrapRecoverCommand(application *application) *cobra.Command {
+	command := &cobra.Command{
+		Use:   "recover",
+		Short: "Restore the proven unborn pre-state of an unborn repository before its governed birth",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			if err := application.confirmMutation(
+				command.Context(),
+				"Recover the unborn pre-state",
+				"Empty the index and remove every reference of the unborn repository? The working tree is never modified.",
+			); err != nil {
+				return err
+			}
+			result, err := services.bootstrap.RecoverUnborn(command.Context(), workflow.RecoverUnbornRequest{
+				Repository: repository,
+				DryRun:     application.options.dryRun,
+			})
+			if err != nil {
+				return err
+			}
+			summary := "Unborn pre-state recovery completed."
+			if result.DryRun {
+				summary = "Unborn pre-state recovery plan generated."
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.bootstrap.recover",
+				Summary:   summary,
+				Fields: map[string]string{
+					"indexEmptied":      boolString(result.IndexEmptied),
+					"referencesRemoved": boolString(result.ReferencesRemoved),
+					"dryRun":            boolString(result.DryRun),
+					"plan":              bootstrapPlanText(result.Plan),
+				},
+			})
+		}),
+	}
+	return command
+}
+
+func newBootstrapPublishCommand(application *application) *cobra.Command {
+	command := &cobra.Command{
+		Use:   "publish",
+		Short: "Publish the born shared lines of a repository that was born without --push",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			inputs.add("publish shared lines", boolString(true))
+			if err := application.confirmMutation(
+				command.Context(),
+				"Publish born shared lines",
+				"Push the born shared lines main and develop to "+repository.Remote+"? This is the governed remote birth of the repository.",
+			); err != nil {
+				return err
+			}
+			result, err := services.bootstrap.PublishResume(command.Context(), workflow.PublishResumeRequest{
+				Repository: repository,
+				DryRun:     application.options.dryRun,
+			})
+			if err != nil {
+				return err
+			}
+			summary := "Born shared lines published."
+			if result.DryRun {
+				summary = "Shared-lines publication plan generated."
+			}
+			fields := map[string]string{
+				"published": boolString(!result.DryRun),
+				"dryRun":    boolString(result.DryRun),
+				"plan":      bootstrapPlanText(result.Plan),
+			}
+			if result.Revision != "" {
+				fields["revision"] = result.Revision
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.bootstrap.publish",
+				Summary:   summary,
+				Fields:    fields,
+			})
+		}),
+	}
+	return command
+}
+
+// bootstrapPlanText renders the genesis plan steps in the compact
+// semicolon-separated report form.
+func bootstrapPlanText(steps []branchapp.PlanStep) string {
+	parts := make([]string, 0, len(steps))
+	for _, step := range steps {
+		parts = append(parts, step.String())
+	}
+	return strings.Join(parts, "; ")
+}
+
+func newReleaseRequestCommand(application *application) *cobra.Command {
+	var (
+		kindRaw      string
+		versionRaw   string
+		keyRaw       string
+		numberRaw    string
+		requesterRaw string
+		parentRunRaw string
+	)
+	command := &cobra.Command{
+		Use:   "request",
+		Short: "Authorize and dispatch one bound protected release or support-line request",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			if !application.protectedLineRequestControllerEnabled() {
+				return protectedLineRequestControllerUnavailable()
+			}
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			operation, err := parseProtectedLineOperation(kindRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("protected-line operation", string(operation))
+			version, err := application.resolveProtectedLineVersion(command.Context(), operation, versionRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("protected-line version", version)
+			key, err := application.resolveKey(command.Context(), services, keyRaw)
+			if err != nil {
+				return err
+			}
+			number, err := application.resolveNumber(command.Context(), numberRaw)
+			if err != nil {
+				return err
+			}
+			id := ticket.NewID(key, number)
+			inputs.add("ticket", id.String())
+			requester, err := application.requireInput(command.Context(), requesterRaw, "Release request requester", "Enter the GitHub actor authorized by the request environment.")
+			if err != nil {
+				return err
+			}
+			inputs.add("requester", requester)
+			parentRun, err := application.requireInput(command.Context(), parentRunRaw, "Release request controller run", "Enter the current GitHub Actions request-controller run ID.")
+			if err != nil {
+				return err
+			}
+			inputs.add("request controller run", parentRun)
+			if err := application.confirmMutation(
+				command.Context(),
+				"Authorize protected-line request",
+				"Persist and dispatch one protected-line request without directly mutating a shared line?",
+			); err != nil {
+				return err
+			}
+			result, err := services.releases.RequestProtectedLine(command.Context(), workflow.RequestProtectedLineRequest{
+				Repository:  repository,
+				Ticket:      id,
+				Operation:   operation,
+				Version:     version,
+				Requester:   requester,
+				ParentRunID: parentRun,
+				DryRun:      application.options.dryRun,
+			})
+			if err != nil {
+				return err
+			}
+			fields := map[string]string{
+				"operation": result.Intent.Kind,
+				"branch":    result.Intent.Branch.String(),
+				"base":      result.Intent.Source.String(),
+				"dryRun":    boolString(result.DryRun),
+			}
+			if !result.DryRun {
+				fields["requestID"] = result.Request.Request.ID()
+				fields["deploymentID"] = strconv.FormatInt(result.Request.Request.DeploymentID(), 10)
+				fields["state"] = string(result.Request.Request.State())
+				fields["expiresAt"] = result.Request.Request.ExpiresAt().Format(time.RFC3339)
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.release.request",
+				Summary:   "Protected-line request authorized and execution dispatched.",
+				Fields:    fields,
+				Data:      result.Intent,
+			})
+		}),
+	}
+	registerReleaseRequestKindFlag(command, &kindRaw)
+	registerProtectedLineVersionFlag(command, &versionRaw)
+	registerTicketKeyFlag(command, &keyRaw)
+	registerTicketNumberFlag(command, &numberRaw)
+	registerRequesterFlag(command, &requesterRaw)
+	registerRunIDFlag(command, &parentRunRaw, "parent-run")
+	return command
+}
+
+func newReleaseExecuteRequestCommand(application *application) *cobra.Command {
+	var (
+		requestIDRaw   string
+		executorRunRaw string
+	)
+	command := &cobra.Command{
+		Use:    "execute-request",
+		Short:  "Validate one bound protected-line request before its workflow mutation",
+		Hidden: true,
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			if !application.protectedLineRequestControllerEnabled() {
+				return protectedLineRequestControllerUnavailable()
+			}
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			requestID, err := application.requireInput(command.Context(), requestIDRaw, "Protected-line request ID", "Enter the durable request ID dispatched by the request controller.")
+			if err != nil {
+				return err
+			}
+			executorRun, err := application.requireInput(command.Context(), executorRunRaw, "Protected-line executor run", "Enter the current execution workflow run ID.")
+			if err != nil {
+				return err
+			}
+			inputs.add("request ID", requestID)
+			inputs.add("executor run", executorRun)
+			if err := application.confirmMutation(
+				command.Context(),
+				"Authorize protected-line execution",
+				"Bind this executor run to one authorized protected-line request?",
+			); err != nil {
+				return err
+			}
+			plan, err := services.releases.AuthorizeProtectedLineExecution(command.Context(), repository, requestID, executorRun)
+			if err != nil {
+				return err
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.release.execute-request",
+				Summary:   "Protected-line execution request validated.",
+				Fields: map[string]string{
+					"requestID":     plan.Request.ID(),
+					"source":        plan.Request.Source().String(),
+					"sourceSHA":     plan.Request.SourceSHA(),
+					"target":        plan.Request.Target().String(),
+					"needsMutation": boolString(plan.NeedsMutation),
+					"state":         string(plan.Request.State()),
+				},
+			})
+		}),
+	}
+	registerRequestIDFlag(command, &requestIDRaw)
+	registerRunIDFlag(command, &executorRunRaw, "executor-run")
+	return command
+}
+
+func newReleaseFinalizeRequestCommand(application *application) *cobra.Command {
+	var (
+		requestIDRaw   string
+		executorRunRaw string
+		recovery       bool
+	)
+	command := &cobra.Command{
+		Use:    "finalize-request",
+		Short:  "Read-only finalize one protected-line execution request",
+		Hidden: true,
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			if !application.protectedLineRequestControllerEnabled() {
+				return protectedLineRequestControllerUnavailable()
+			}
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			requestID, err := application.requireInput(command.Context(), requestIDRaw, "Protected-line request ID", "Enter the durable request ID to finalize.")
+			if err != nil {
+				return err
+			}
+			executorRun := strings.TrimSpace(executorRunRaw)
+			if !recovery {
+				executorRun, err = application.requireInput(command.Context(), executorRunRaw, "Protected-line executor run", "Enter the correlated execution workflow run ID.")
+				if err != nil {
+					return err
+				}
+			}
+			inputs.add("request ID", requestID)
+			inputs.add("recovery", boolString(recovery))
+			if executorRun != "" {
+				inputs.add("executor run", executorRun)
+			}
+			if err := application.confirmMutation(
+				command.Context(),
+				"Finalize protected-line request",
+				"Write only the independently verified audit state for this protected-line request?",
+			); err != nil {
+				return err
+			}
+			result, err := services.releases.FinalizeProtectedLineRequest(command.Context(), repository, requestID, executorRun, recovery)
+			if err != nil {
+				return err
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.release.finalize-request",
+				Summary:   "Protected-line request finalization completed.",
+				Fields: map[string]string{
+					"requestID":    result.Request.ID(),
+					"state":        string(result.Request.State()),
+					"target":       result.Request.Target().String(),
+					"sourceSHA":    result.Request.SourceSHA(),
+					"executorRun":  result.Request.ExecutorRunID(),
+					"deploymentID": strconv.FormatInt(result.Request.DeploymentID(), 10),
+				},
+			})
+		}),
+	}
+	registerRequestIDFlag(command, &requestIDRaw)
+	registerRunIDFlag(command, &executorRunRaw, "executor-run")
+	command.Flags().BoolVar(&recovery, "recovery", false, "allow only read-only finalization of a verification-pending request")
+	return command
+}
+
+func parseProtectedLineOperation(raw string) (releaserequest.Operation, error) {
+	switch releaserequest.Operation(raw) {
+	case releaserequest.OperationRelease, releaserequest.OperationSupport:
+		return releaserequest.Operation(raw), nil
+	default:
+		return "", problem.New(problem.Details{
+			Code:        problem.CodeInvalidInput,
+			Category:    problem.CategoryGovernance,
+			Field:       "protected-line operation",
+			Actual:      raw,
+			Expected:    "release or support",
+			Rule:        "request authorization binds one protected release or support-line operation",
+			Remediation: "select release for develop-derived cuts or support for a released main line",
+		})
+	}
+}
+
+func (application *application) resolveProtectedLineVersion(
+	ctx context.Context,
+	operation releaserequest.Operation,
+	raw string,
+) (string, error) {
+	switch operation {
+	case releaserequest.OperationRelease:
+		version, err := application.resolveReleaseVersion(ctx, raw)
+		if err != nil {
+			return "", err
+		}
+		return version.String(), nil
+	case releaserequest.OperationSupport:
+		version, err := application.resolveSupportVersion(ctx, raw)
+		if err != nil {
+			return "", err
+		}
+		return version.String(), nil
+	default:
+		_, err := parseProtectedLineOperation(string(operation))
+		return "", err
 	}
 }
 
@@ -1368,6 +2045,9 @@ func newReleaseCutCommand(application *application) *cobra.Command {
 				return err
 			}
 			inputs.add("release version", version.String())
+			if dispatch && !application.options.dryRun {
+				return protectedLineDirectDispatchDisabled()
+			}
 			if err := application.confirmMutation(command.Context(), "Cut release", "Create release/"+version.String()+" from origin/develop?"); err != nil {
 				return err
 			}
@@ -1379,24 +2059,10 @@ func newReleaseCutCommand(application *application) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var dispatched port.SharedLineDispatchResult
-			if dispatch && !application.options.dryRun {
-				if services.lifecycle == nil {
-					return releaseLifecycleProviderUnavailable()
-				}
-				dispatched, err = services.releases.DispatchSharedLine(command.Context(), repository, result.Intent)
-				if err != nil {
-					return err
-				}
-			}
-			summary := "Protected release-line creation intent prepared."
-			if dispatch && !application.options.dryRun {
-				summary = "Protected release line created and verified."
-			}
 			return application.report(command, port.Report{
 				Operation: "workflow.release.cut",
 				Summary: application.withInteractiveFetchSummary(
-					summary,
+					"Protected release-line creation intent prepared.",
 					repository.Remote,
 					fetchCompleted(result.DryRun, result.Plan),
 				),
@@ -1405,15 +2071,14 @@ func newReleaseCutCommand(application *application) *cobra.Command {
 					"base":              result.Intent.Source.String(),
 					"workflow":          result.Intent.Workflow,
 					"dispatchRequested": boolString(dispatch),
-					"workflowRunURL":    dispatched.WorkflowRunURL,
 					"dryRun":            boolString(result.DryRun),
 				},
 				Data: result.Intent,
 			})
 		}),
 	}
-	command.Flags().StringVar(&versionRaw, "version", "", "release semantic version")
-	command.Flags().BoolVar(&dispatch, "dispatch", false, "dispatch and verify the protected-line workflow through the configured provider")
+	registerReleaseVersionFlag(command, &versionRaw)
+	command.Flags().BoolVar(&dispatch, "dispatch", false, "request direct executor dispatch (rejected outside dry-run)")
 	return command
 }
 
@@ -1501,11 +2166,11 @@ func newReleaseStabilizeCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&releaseRaw, "release", "", "release/<semver> line")
-	command.Flags().StringVar(&kindRaw, "kind", "", "blocker, docs, or release-prep")
-	command.Flags().StringVar(&keyRaw, "key", "", "ticket key")
-	command.Flags().StringVar(&numberRaw, "ticket", "", "ticket number")
-	command.Flags().StringVar(&slugRaw, "slug", "", "kebab-case stabilization description")
+	registerReleaseLineFlag(command, &releaseRaw, "")
+	registerStabilizationKindFlag(command, &kindRaw)
+	registerTicketKeyFlag(command, &keyRaw)
+	registerTicketNumberFlag(command, &numberRaw)
+	registerSlugFlag(command, &slugRaw, "slug", "for the stabilization branch")
 	command.Flags().BoolVar(&switchTo, "switch", true, "switch to the stabilization branch after creating it")
 	return command
 }
@@ -1514,6 +2179,7 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 	var (
 		branchRaw         string
 		releaseRaw        string
+		bodyFile          string
 		push              bool
 		createPullRequest bool
 		draft             bool
@@ -1524,6 +2190,10 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 		Short: "Validate and prepare a stabilization pull request for its release line",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -1555,7 +2225,7 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 			if resume && application.options.dryRun {
 				return invalidOption("resume", "true", "a non-dry-run invocation")
 			}
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			label := "Publish release stabilization"
@@ -1579,6 +2249,7 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 					Base:            &base,
 					WorkflowManaged: true,
 					Draft:           draft,
+					Body:            body,
 				})
 			} else {
 				result, err = services.tickets.PublishTicket(command.Context(), workflow.PublishTicketRequest{
@@ -1587,6 +2258,7 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 					Base:            &base,
 					WorkflowManaged: true,
 					Draft:           draft,
+					Body:            body,
 					DryRun:          application.options.dryRun,
 				})
 			}
@@ -1612,6 +2284,7 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 				"pullRequestTarget":    result.PullRequest.Target.String(),
 				"publishedPullRequest": result.PublishedURL,
 			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			addQualityFields(fields, result)
 			return application.report(command, port.Report{
 				Operation: "workflow.release.publish-stabilization",
@@ -1625,8 +2298,9 @@ func newReleasePublishStabilizationCommand(application *application) *cobra.Comm
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "stabilization branch; defaults to the current branch")
-	command.Flags().StringVar(&releaseRaw, "release", "", "release/<semver> target line")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "stabilization branch; defaults to the current branch")
+	registerReleaseLineFlag(command, &releaseRaw, "target")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the stabilization branch after validation")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -1638,6 +2312,7 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 	var (
 		branchRaw         string
 		releaseRaw        string
+		bodyFile          string
 		push              bool
 		createPullRequest bool
 		draft             bool
@@ -1648,6 +2323,10 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 		Short: "Align a release-preparation branch with main before promotion",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -1670,7 +2349,7 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 				return err
 			}
 			inputs.add("release line", release.String())
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			if err := application.confirmMutation(
@@ -1688,6 +2367,7 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 				CreatePullRequest: createPullRequest,
 				Draft:             draft,
 				Resume:            resume,
+				Body:              body,
 				DryRun:            application.options.dryRun,
 			})
 			if err != nil {
@@ -1704,6 +2384,7 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 				"publishedPullRequest": result.PublishedURL,
 				"dryRun":               boolString(result.DryRun),
 			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			if result.Quality != nil {
 				fields["qualityStatus"] = string(result.Quality.Status)
 				fields["qualityDetail"] = result.Quality.Detail
@@ -1716,8 +2397,9 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "release-preparation branch; defaults to the current branch")
-	command.Flags().StringVar(&releaseRaw, "release", "", "release/<semver> target line")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "release-preparation branch; defaults to the current branch")
+	registerReleaseLineFlag(command, &releaseRaw, "target")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the aligned release-preparation branch")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the release stabilization pull request after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -1728,6 +2410,7 @@ func newReleaseAlignPromotionBaseCommand(application *application) *cobra.Comman
 func newReleasePromotionCommand(application *application) *cobra.Command {
 	var (
 		releaseRaw        string
+		bodyFile          string
 		createPullRequest bool
 		draft             bool
 	)
@@ -1736,6 +2419,10 @@ func newReleasePromotionCommand(application *application) *cobra.Command {
 		Short: "Prepare the release/<semver> to main pull request",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -1750,16 +2437,20 @@ func newReleasePromotionCommand(application *application) *cobra.Command {
 				return err
 			}
 			inputs.add("release branch", release.String())
+			if err := validatePullRequestBody(createPullRequest, body); err != nil {
+				return err
+			}
 			result, err := services.releases.PrepareReleasePromotion(command.Context(), workflow.PrepareReleasePromotionRequest{
 				Repository: repository,
 				Release:    release,
 				Draft:      draft,
+				Body:       body,
 				DryRun:     application.options.dryRun,
 			})
 			if err != nil {
 				return err
 			}
-			create, err := application.resolvePullRequestPublication(
+			updatedPullRequest, create, err := application.resolvePullRequestPublication(
 				command.Context(),
 				services,
 				result.PullRequest,
@@ -1769,29 +2460,34 @@ func newReleasePromotionCommand(application *application) *cobra.Command {
 				return err
 			}
 			if create {
+				result.PullRequest = updatedPullRequest
 				if err := services.tickets.PreflightPullRequest(command.Context(), repository, result.PullRequest); err != nil {
 					return err
 				}
-				publishedURL, err := services.tickets.PublishPullRequest(command.Context(), repository, result.PullRequest)
+				publication, err := services.tickets.PublishPullRequest(command.Context(), repository, result.PullRequest)
 				if err != nil {
 					return err
 				}
-				result.PublishedURL = publishedURL
+				result.PublishedURL = publication.URL
+				result.IntegrationLineReturn = publication.IntegrationLineReturn
 			}
+			fields := map[string]string{
+				"source": result.PullRequest.Source.String(),
+				"target": result.PullRequest.Target.String(),
+				"title":  result.PullRequest.Title,
+				"url":    result.PublishedURL,
+			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			return application.report(command, port.Report{
 				Operation: "workflow.release.promote",
 				Summary:   "Release promotion pull request prepared.",
-				Fields: map[string]string{
-					"source": result.PullRequest.Source.String(),
-					"target": result.PullRequest.Target.String(),
-					"title":  result.PullRequest.Title,
-					"url":    result.PublishedURL,
-				},
-				Data: result.PullRequest,
+				Fields:    fields,
+				Data:      result.PullRequest,
 			})
 		}),
 	}
-	command.Flags().StringVar(&releaseRaw, "release", "", "release/<semver> branch")
+	registerReleaseLineFlag(command, &releaseRaw, "")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
 	return command
@@ -1799,6 +2495,7 @@ func newReleasePromotionCommand(application *application) *cobra.Command {
 
 func newReleaseBackmergeCommand(application *application) *cobra.Command {
 	var releaseRaw string
+	var bodyFile string
 	var createPullRequest bool
 	var draft bool
 	command := &cobra.Command{
@@ -1806,6 +2503,10 @@ func newReleaseBackmergeCommand(application *application) *cobra.Command {
 		Short: "Verify release delivery and conditionally prepare a develop backmerge",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -1820,10 +2521,14 @@ func newReleaseBackmergeCommand(application *application) *cobra.Command {
 				return err
 			}
 			inputs.add("release branch", release.String())
+			if err := validatePullRequestBody(createPullRequest, body); err != nil {
+				return err
+			}
 			result, err := services.releases.AssessReleaseBackmerge(command.Context(), workflow.AssessReleaseBackmergeRequest{
 				Repository: repository,
 				Release:    release,
 				Draft:      draft,
+				Body:       body,
 				DryRun:     application.options.dryRun,
 			})
 			if err != nil {
@@ -1845,7 +2550,7 @@ func newReleaseBackmergeCommand(application *application) *cobra.Command {
 					Data:      result,
 				})
 			}
-			create, err := application.resolvePullRequestPublication(
+			updatedPullRequest, create, err := application.resolvePullRequestPublication(
 				command.Context(),
 				services,
 				*result.PullRequest,
@@ -1855,14 +2560,16 @@ func newReleaseBackmergeCommand(application *application) *cobra.Command {
 				return err
 			}
 			if create {
+				*result.PullRequest = updatedPullRequest
 				if err := services.tickets.PreflightPullRequest(command.Context(), repository, *result.PullRequest); err != nil {
 					return err
 				}
-				publishedURL, err := services.tickets.PublishPullRequest(command.Context(), repository, *result.PullRequest)
+				publication, err := services.tickets.PublishPullRequest(command.Context(), repository, *result.PullRequest)
 				if err != nil {
 					return err
 				}
-				fields["url"] = publishedURL
+				fields["url"] = publication.URL
+				addIntegrationLineReturnFields(fields, publication.IntegrationLineReturn)
 			}
 			fields["source"] = result.PullRequest.Source.String()
 			fields["target"] = result.PullRequest.Target.String()
@@ -1879,7 +2586,8 @@ func newReleaseBackmergeCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&releaseRaw, "release", "", "delivered release/<semver> branch")
+	registerReleaseLineFlag(command, &releaseRaw, "delivered")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
 	return command
@@ -1889,6 +2597,7 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 	var (
 		branchRaw         string
 		releaseRaw        string
+		bodyFile          string
 		push              bool
 		createPullRequest bool
 		draft             bool
@@ -1900,6 +2609,10 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 		Short: "Align a release-preparation branch with develop before reconciliation",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -1922,7 +2635,7 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 				return err
 			}
 			inputs.add("release line", release.String())
-			if err := application.validatePullRequestPublication(services, push, createPullRequest); err != nil {
+			if err := application.validatePullRequestPublication(services, push, createPullRequest, body); err != nil {
 				return err
 			}
 			if err := application.confirmMutation(
@@ -1943,6 +2656,7 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 					Draft:             draft,
 					Resume:            resume,
 					Prepared:          prepared,
+					Body:              body,
 					DryRun:            application.options.dryRun,
 				},
 			)
@@ -1963,6 +2677,7 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 				"publishedPullRequest":  result.PublishedURL,
 				"dryRun":                boolString(result.DryRun),
 			}
+			addIntegrationLineReturnFields(fields, result.IntegrationLineReturn)
 			if result.Quality != nil {
 				fields["qualityStatus"] = string(result.Quality.Status)
 				fields["qualityDetail"] = result.Quality.Detail
@@ -1975,8 +2690,9 @@ func newReleaseAlignReconciliationBaseCommand(application *application) *cobra.C
 			})
 		}),
 	}
-	command.Flags().StringVar(&branchRaw, "branch", "", "reconciliation-preparation branch; defaults to the current branch")
-	command.Flags().StringVar(&releaseRaw, "release", "", "delivered release/<semver> line")
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "reconciliation-preparation branch; defaults to the current branch")
+	registerReleaseLineFlag(command, &releaseRaw, "delivered")
+	registerPullRequestBodyFileFlag(command, &bodyFile, "mandatory with --create-pull-request")
 	command.Flags().BoolVar(&push, "push", false, "push the preparation branch after validation")
 	command.Flags().BoolVar(&createPullRequest, "create-pull-request", false, "create the pull request through the configured provider after pushing")
 	command.Flags().BoolVar(&draft, "draft", false, "mark the pull request intent as a draft")
@@ -2004,6 +2720,9 @@ func newSupportPrepareCommand(application *application) *cobra.Command {
 				return err
 			}
 			inputs.add("support version", version.String())
+			if dispatch && !application.options.dryRun {
+				return protectedLineDirectDispatchDisabled()
+			}
 			if err := application.confirmMutation(command.Context(), "Create support line", "Create support/"+version.String()+" from origin/main?"); err != nil {
 				return err
 			}
@@ -2015,24 +2734,10 @@ func newSupportPrepareCommand(application *application) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var dispatched port.SharedLineDispatchResult
-			if dispatch && !application.options.dryRun {
-				if services.lifecycle == nil {
-					return releaseLifecycleProviderUnavailable()
-				}
-				dispatched, err = services.releases.DispatchSharedLine(command.Context(), repository, result.Intent)
-				if err != nil {
-					return err
-				}
-			}
-			summary := "Protected support-line creation intent prepared."
-			if dispatch && !application.options.dryRun {
-				summary = "Protected support line created and verified."
-			}
 			return application.report(command, port.Report{
 				Operation: "workflow.release.support",
 				Summary: application.withInteractiveFetchSummary(
-					summary,
+					"Protected support-line creation intent prepared.",
 					repository.Remote,
 					fetchCompleted(result.DryRun, result.Plan),
 				),
@@ -2041,14 +2746,13 @@ func newSupportPrepareCommand(application *application) *cobra.Command {
 					"base":              result.Intent.Source.String(),
 					"workflow":          result.Intent.Workflow,
 					"dispatchRequested": boolString(dispatch),
-					"workflowRunURL":    dispatched.WorkflowRunURL,
 					"dryRun":            boolString(result.DryRun),
 				},
 				Data: result.Intent,
 			})
 		}),
 	}
-	command.Flags().StringVar(&versionRaw, "version", "", "support major.minor version")
-	command.Flags().BoolVar(&dispatch, "dispatch", false, "dispatch and verify the protected-line workflow through the configured provider")
+	registerSupportVersionFlag(command, &versionRaw)
+	command.Flags().BoolVar(&dispatch, "dispatch", false, "request direct executor dispatch (rejected outside dry-run)")
 	return command
 }

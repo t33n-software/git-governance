@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/adapters/github"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/adapters/github"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 func TestDefaultRuntimeConstructsAllAdapters(t *testing.T) {
@@ -20,8 +20,9 @@ func TestDefaultRuntimeConstructsAllAdapters(t *testing.T) {
 
 	if runtime.GitFactory == nil || runtime.StoreFactory == nil || runtime.KeyPolicy == nil ||
 		runtime.QualityFactory == nil || runtime.GitHubAuthFactory == nil || runtime.Browser == nil ||
-		runtime.GitHubAppClientID == nil || runtime.GitHubCredentialBrokerURL == nil ||
-		runtime.GitHubWorkloadIdentity == nil || runtime.HotfixPropagationPublisherEnabled == nil ||
+		runtime.GitHubCredentialBrokerURL == nil ||
+		runtime.GitHubWorkloadIdentity == nil || runtime.GitHubWorkflowToken == nil ||
+		runtime.GitHubWorkflowTokenEnabled == nil || runtime.HotfixPropagationPublisherEnabled == nil ||
 		runtime.Tools == nil || runtime.PromptFactory == nil ||
 		runtime.InputIsTerminal == nil || runtime.OutputIsTerminal == nil {
 		t.Fatal("default runtime left a required dependency unset")
@@ -38,9 +39,10 @@ func TestDefaultRuntimeConstructsAllAdapters(t *testing.T) {
 	if runtime.GitHubAuthFactory(time.Second) == nil {
 		t.Fatal("default GitHub authentication runtime dependencies are unavailable")
 	}
-	_ = runtime.GitHubAppClientID()
 	_ = runtime.GitHubCredentialBrokerURL()
 	_ = runtime.GitHubWorkloadIdentity()
+	_ = runtime.GitHubWorkflowToken()
+	_ = runtime.GitHubWorkflowTokenEnabled()
 	_ = runtime.HotfixPropagationPublisherEnabled()
 	if runtime.PromptFactory(true, "never") == nil {
 		t.Fatal("default prompt factory returned nil")
@@ -67,6 +69,26 @@ func TestDefaultRuntimeHotfixPropagationPublisherRequiresManagedBoundary(t *test
 	}
 }
 
+func TestDefaultRuntimeWorkflowTokenRequiresExplicitControllerMarker(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_TOKEN", "ephemeral-token")
+	t.Setenv("GIT_GOVERNANCE_WORKFLOW_TOKEN", "server")
+	runtime := defaultRuntime()
+	if !runtime.GitHubWorkflowTokenEnabled() || runtime.GitHubWorkflowToken() != "ephemeral-token" {
+		t.Fatal("default runtime did not enable the explicit protected-line controller token")
+	}
+
+	t.Setenv("GIT_GOVERNANCE_WORKFLOW_TOKEN", "local")
+	if runtime.GitHubWorkflowTokenEnabled() {
+		t.Fatal("default runtime accepted an unmarked workflow token")
+	}
+	t.Setenv("GITHUB_ACTIONS", "false")
+	t.Setenv("GIT_GOVERNANCE_WORKFLOW_TOKEN", "server")
+	if runtime.GitHubWorkflowTokenEnabled() {
+		t.Fatal("default runtime accepted a controller marker outside GitHub Actions")
+	}
+}
+
 func TestNewApplicationSuppliesAndPreservesRuntimeSeams(t *testing.T) {
 	options := runtimeTestOptions()
 	withFallbacks := newApplication(Runtime{}, options)
@@ -76,7 +98,7 @@ func TestNewApplicationSuppliesAndPreservesRuntimeSeams(t *testing.T) {
 	if withFallbacks.runtime.GitFactory == nil || withFallbacks.runtime.StoreFactory == nil ||
 		withFallbacks.runtime.KeyPolicy == nil || withFallbacks.runtime.QualityFactory == nil ||
 		withFallbacks.runtime.GitHubAuthFactory == nil || withFallbacks.runtime.Browser == nil ||
-		withFallbacks.runtime.GitHubAppClientID == nil || withFallbacks.runtime.GitHubCredentialBrokerURL == nil ||
+		withFallbacks.runtime.GitHubCredentialBrokerURL == nil ||
 		withFallbacks.runtime.GitHubWorkloadIdentity == nil || withFallbacks.runtime.HotfixPropagationPublisherEnabled == nil ||
 		withFallbacks.runtime.Tools == nil || withFallbacks.runtime.PromptFactory == nil ||
 		withFallbacks.runtime.InputIsTerminal == nil || withFallbacks.runtime.OutputIsTerminal == nil {
@@ -113,14 +135,17 @@ func TestNewApplicationSuppliesAndPreservesRuntimeSeams(t *testing.T) {
 			return githubAuth
 		},
 		Browser: browser,
-		GitHubAppClientID: func() string {
-			return "public-client-id"
-		},
 		GitHubCredentialBrokerURL: func() string {
 			return "https://broker.example"
 		},
 		GitHubWorkloadIdentity: func() string {
 			return "workload-identity"
+		},
+		GitHubWorkflowToken: func() string {
+			return "ephemeral-token"
+		},
+		GitHubWorkflowTokenEnabled: func() bool {
+			return true
 		},
 		HotfixPropagationPublisherEnabled: func() bool {
 			return true
@@ -140,9 +165,10 @@ func TestNewApplicationSuppliesAndPreservesRuntimeSeams(t *testing.T) {
 		application.runtime.QualityFactory("quality.yaml", time.Second) != factoryQuality ||
 		application.runtime.GitHubAuthFactory(time.Second) != githubAuth ||
 		application.runtime.Browser != browser ||
-		application.runtime.GitHubAppClientID() != "public-client-id" ||
 		application.runtime.GitHubCredentialBrokerURL() != "https://broker.example" ||
 		application.runtime.GitHubWorkloadIdentity() != "workload-identity" ||
+		application.runtime.GitHubWorkflowToken() != "ephemeral-token" ||
+		!application.runtime.GitHubWorkflowTokenEnabled() ||
 		!application.runtime.HotfixPropagationPublisherEnabled() ||
 		application.runtime.Tools != tools ||
 		application.runtime.PromptFactory(false, "auto") != prompt {
@@ -181,8 +207,8 @@ func TestServicesWireDependenciesAndQualityFallback(t *testing.T) {
 	}, options)
 
 	services := application.services()
-	if services.git != git || services.branches == nil || services.sync == nil || services.commits == nil ||
-		services.tickets == nil || services.releases == nil || services.preferences == nil || services.doctor == nil {
+	if services.git != git || services.branches == nil || services.sync == nil || services.refreshSharedLines == nil ||
+		services.commits == nil || services.tickets == nil || services.releases == nil || services.preferences == nil || services.doctor == nil {
 		t.Fatal("services did not construct the complete application graph")
 	}
 	if gitTimeout != options.timeout || storePath != options.config {
@@ -216,8 +242,7 @@ func TestServicesWireDependenciesAndQualityFallback(t *testing.T) {
 		t.Fatalf("quality fallback = calls %d, path %q, timeout %s", fallbackCalls, qualityPath, qualityTimeout)
 	}
 
-	githubOptions := runtimeTestOptions()
-	githubOptions.pullRequestProvider = "github"
+	git.remoteURL = "https://github.com/owner/repository.git"
 	githubApplication := newApplication(Runtime{
 		GitFactory: func(time.Duration) port.GitRepository {
 			return git
@@ -236,9 +261,73 @@ func TestServicesWireDependenciesAndQualityFallback(t *testing.T) {
 		GitHubWorkloadIdentity: func() string {
 			return "workload-identity"
 		},
-	}, githubOptions)
+	}, runtimeTestOptions())
+	githubApplication.commandContext = context.Background()
 	if !githubApplication.services().tickets.HasPullRequestPublisher() {
-		t.Fatal("GitHub provider selection did not construct a pull-request publisher")
+		t.Fatal("the derived GitHub posture did not construct a pull-request publisher")
+	}
+}
+
+// TestDerivedPublisherComposition pins the provider-derivation posture of the
+// composition root: a parseable hosting remote of a bound command execution
+// constructs the publisher, an unparseable remote stays neutral, a
+// composition outside a command execution stays neutral, and the verdict is
+// memoized per instance.
+func TestDerivedPublisherComposition(t *testing.T) {
+	t.Run("derives the publisher from a canonical GitHub remote", func(t *testing.T) {
+		git := &runtimeTestGit{remoteURL: "https://github.com/owner/repository.git"}
+		application := newApplication(Runtime{
+			GitFactory: func(time.Duration) port.GitRepository { return git },
+		}, runtimeTestOptions())
+		application.commandContext = context.Background()
+		if !application.services().tickets.HasPullRequestPublisher() {
+			t.Fatal("canonical GitHub remote did not derive a pull-request publisher")
+		}
+	})
+
+	t.Run("an unparseable remote stays provider-neutral", func(t *testing.T) {
+		git := &runtimeTestGit{remoteURL: "https://example.invalid/repository.git"}
+		application := newApplication(Runtime{
+			GitFactory: func(time.Duration) port.GitRepository { return git },
+		}, runtimeTestOptions())
+		application.commandContext = context.Background()
+		if application.services().tickets.HasPullRequestPublisher() {
+			t.Fatal("an unparseable remote unexpectedly derived a pull-request publisher")
+		}
+	})
+
+	t.Run("a composition outside a command execution stays provider-neutral", func(t *testing.T) {
+		git := &runtimeTestGit{remoteURL: "https://github.com/owner/repository.git"}
+		application := newApplication(Runtime{
+			GitFactory: func(time.Duration) port.GitRepository { return git },
+		}, runtimeTestOptions())
+		if application.services().tickets.HasPullRequestPublisher() {
+			t.Fatal("an unbound composition unexpectedly derived a pull-request publisher")
+		}
+	})
+
+	t.Run("the derivation verdict is memoized per instance", func(t *testing.T) {
+		git := &runtimeTestGit{remoteURL: "https://github.com/owner/repository.git"}
+		application := newApplication(Runtime{
+			GitFactory: func(time.Duration) port.GitRepository { return git },
+		}, runtimeTestOptions())
+		application.commandContext = context.Background()
+		application.services()
+		firstCalls := git.discoverCalls
+		application.services()
+		if git.discoverCalls != firstCalls {
+			t.Fatalf("second composition re-resolved the remote: discover calls %d, want %d", git.discoverCalls, firstCalls)
+		}
+	})
+}
+
+// TestPullRequestPublicationIntentCauseVocabulary pins the derived
+// intent-only report vocabulary rendered from the single cause register.
+func TestPullRequestPublicationIntentCauseVocabulary(t *testing.T) {
+	application := newApplication(Runtime{}, runtimeTestOptions())
+	if got := application.pullRequestPublicationIntentCause(); got !=
+		"intent-only; no supported hosting identity derived from the selected remote" {
+		t.Fatalf("intent cause = %q", got)
 	}
 }
 
@@ -750,15 +839,28 @@ type runtimeTestGit struct {
 	discoverErr     error
 	receivedContext context.Context
 	directory       string
+	remoteURL       string
+	discoverCalls   int
 }
 
 func (git *runtimeTestGit) Discover(ctx context.Context, directory string) (port.RepositoryIdentity, error) {
 	git.receivedContext = ctx
 	git.directory = directory
+	git.discoverCalls++
 	if git.discoverErr != nil {
 		return port.RepositoryIdentity{}, git.discoverErr
 	}
 	return git.identity, nil
+}
+
+// RemoteURL keeps the derived-provider composition resolvable for the fake:
+// the configured remoteURL drives the derivation verdict; the default stays
+// an unresolvable remote so unrelated tests keep the provider-neutral path.
+func (git *runtimeTestGit) RemoteURL(_ context.Context, _ port.RepositoryIdentity) (string, error) {
+	if git.remoteURL == "" {
+		return "", errors.New("no configured remote")
+	}
+	return git.remoteURL, nil
 }
 
 type runtimeTestStore struct {
@@ -786,6 +888,9 @@ type runtimeTestPrompt struct {
 	confirmErr      error
 	confirmRequests []port.ConfirmRequest
 	confirmContexts []context.Context
+	selectValue     string
+	selectErr       error
+	selectRequests  []port.SelectRequest
 }
 
 func (prompt *runtimeTestPrompt) Input(ctx context.Context, request port.InputRequest) (string, error) {
@@ -794,8 +899,15 @@ func (prompt *runtimeTestPrompt) Input(ctx context.Context, request port.InputRe
 	return prompt.inputValue, prompt.inputErr
 }
 
-func (*runtimeTestPrompt) Select(context.Context, port.SelectRequest) (string, error) {
-	return "", errors.New("unexpected select prompt")
+func (prompt *runtimeTestPrompt) Select(ctx context.Context, request port.SelectRequest) (string, error) {
+	prompt.selectRequests = append(prompt.selectRequests, request)
+	if prompt.selectErr != nil {
+		return "", prompt.selectErr
+	}
+	if prompt.selectValue == "" {
+		return "", errors.New("unexpected select prompt")
+	}
+	return prompt.selectValue, nil
 }
 
 func (prompt *runtimeTestPrompt) Confirm(ctx context.Context, request port.ConfirmRequest) (bool, error) {

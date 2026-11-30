@@ -2,7 +2,7 @@
 
 ## Development prerequisites
 
-- Go 1.26.5; `go.mod` pins `toolchain go1.26.5`
+- Go 1.27.4; `go.mod` pins `go 1.27` plus `toolchain go1.27.4`
 - Git 2.53 or newer recommended
 
 ```powershell
@@ -25,7 +25,7 @@ repository policy because it mutates a developer's global Go configuration.
 
 ```powershell
 go test -mod=readonly ./...
-go run -mod=readonly .\cmd\check-coverage
+go tool -modfile tools/go.mod check-coverage
 go vet -mod=readonly ./...
 go run -mod=readonly .\cmd\git-governance --help
 ```
@@ -70,16 +70,17 @@ Every behavior change requires tests at the lowest meaningful boundary:
 Run the full local gate:
 
 ```powershell
-go run -mod=readonly .\cmd\build
+go tool -modfile tools/go.mod quality-gate
 ```
 
-The build runner owns the complete ordered quality sequence and resolves its
-pinned development tools from `tools/go.mod`; do not require globally installed
-linters, vulnerability scanners, or Lefthook binaries.
+The pinned quality-gate orchestrator owns the complete ordered quality
+sequence and resolves every development tool from `tools/go.mod`; do not
+require globally installed linters, vulnerability scanners, or Lefthook
+binaries.
 
-`cmd/check-coverage` runs its coverage tests uncached. It rejects every Go
-package reported without a `_test.go` file and every package with executable
-statements below `100.0%` coverage.
+The pinned `check-coverage` tool runs its coverage tests uncached. It rejects
+every Go package reported without a `_test.go` file and every package with
+executable statements below `100.0%` coverage.
 
 Dependency updates belong in a separately reviewed update lane. That lane is
 the only place allowed to run `go get` or a mutating `go mod tidy`; normal
@@ -104,13 +105,9 @@ gate:
 
 ```json
 {
-  "schemaVersion": 2,
-  "defaults": {
-    "includeFamilies": [
-      "feature", "fix", "docs", "refactor",
-      "chore", "test", "perf", "hotfix"
-    ]
-  },
+  "schemaVersion": 4,
+  "toolchain": { "language": "go", "version": "1.27.4" },
+  "extends": [],
   "gates": [
     {
       "name": "unit-tests",
@@ -121,7 +118,7 @@ gate:
     {
       "name": "complete-statement-coverage",
       "command": "go",
-      "args": ["run", "./cmd/check-coverage"],
+      "args": ["tool", "-modfile", "tools/go.mod", "check-coverage"],
       "timeout": "5m"
     }
   ]
@@ -129,7 +126,9 @@ gate:
 ```
 
 The runner rejects shell strings, absolute or escaping working directories,
-unknown fields, duplicate names, invalid family scopes, and invalid timeouts.
+unknown fields, duplicate names, invalid family scopes, a missing, malformed,
+or unpinned toolchain identity, malformed capability pack references, and
+invalid timeouts.
 No file means `qualityStatus=unconfigured`, not a successful
 project-quality result. Gates inherit the default family set unless they
 declare `includeFamilies` and/or `excludeFamilies`; private `scratch` work is
@@ -174,11 +173,12 @@ release stabilization and hotfix propagation are explicit lifecycle exceptions.
 
 ## Lefthook
 
-Install the approved Lefthook binary, then:
+The repository declares Lefthook as a Go tool in its root `go.mod`; resolve it
+through the project tool surface instead of a global installation:
 
 ```powershell
-lefthook install
-lefthook validate
+go tool lefthook install
+go tool lefthook validate
 ```
 
 The hook configuration is deliberately thin. Do not add regexes, live network
@@ -189,10 +189,10 @@ calls, direct `git pull`, rebase, merge, or business logic to `lefthook.yml`.
 When a product contract changes, update the relevant local document:
 
 - `README.md` for user-facing behavior;
-- `docs/specification/POLICY-UND-VALIDIERUNG.md` for grammar and validation;
-- `docs/specification/CLI-VERTRAG.md` for flags and commands;
-- `docs/architecture/ADR-0001-GO-CLI-ZIELARCHITEKTUR.md` for architecture;
-- `docs/operations/INSTALLATION-UND-RELEASE.md` for delivery;
+- `docs/specification/policy-and-validation.md` for grammar and validation;
+- `docs/specification/cli-contract.md` for flags and commands;
+- `docs/architecture/ADR-0001-GO-CLI-TARGET-ARCHITECTURE.md` for architecture;
+- `docs/operations/installation-and-release.md` for delivery;
 - `docs/TRACEABILITY.md` for implementation and verification status.
 
 The repository must remain self-contained. Do not add dependencies on external
@@ -201,7 +201,7 @@ rule files or unpublished documentation.
 ## Release handoff
 
 The local CLI prepares release promotion only. After a protected
-`release/<semver> -> main` merge, the `Tag Approved Release` workflow creates
+`release/<semver> -> main` merge, the `Tag Promoted Release` workflow creates
 the annotated immutable `v<semver>` tag at the merge commit and dispatches the
 artifact workflow. Do not create release tags from a developer workstation.
 

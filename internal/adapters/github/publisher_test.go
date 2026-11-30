@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 func TestPublisherCreatesAndReusesPullRequests(t *testing.T) {
@@ -45,6 +45,7 @@ func TestPublisherCreatesAndReusesPullRequests(t *testing.T) {
 				}
 				if body != (createPullRequestRequest{
 					Title: "ABC-123: add export",
+					Body:  "Summary: Add the export button.\n\nScope and Non-Goals: The export button only.\n\nCommit Series:\n- feat(ABC-123): add export button\n\nRisk and Rollback: Low; revert the commit.\n\nVerification and Review Focus: Unit tests; review the button wiring.",
 					Head:  "feature/ABC-123-add-export",
 					Base:  "develop",
 					Draft: true,
@@ -125,6 +126,16 @@ func TestPublisherRejectsInvalidConfigurationAndIntent(t *testing.T) {
 	t.Run("incomplete intent", func(t *testing.T) {
 		invalid := publication
 		invalid.PullRequest.Title = ""
+		_, err := New(Options{
+			Resolver:   testCredentialResolver(),
+			APIBaseURL: defaultAPIBaseURL,
+		}).Publish(context.Background(), invalid)
+		assertProblem(t, err, problem.CodeConfigurationInvalid)
+	})
+
+	t.Run("missing mandatory description", func(t *testing.T) {
+		invalid := publication
+		invalid.PullRequest.Body = "  "
 		_, err := New(Options{
 			Resolver:   testCredentialResolver(),
 			APIBaseURL: defaultAPIBaseURL,
@@ -324,6 +335,7 @@ func TestPublisherCredentialResolutionFailures(t *testing.T) {
 	if _, err := publisher.request(
 		context.Background(),
 		repositoryRef{host: "github.com", owner: "acme", name: "governance"},
+		port.CapabilityPullRequests,
 		http.MethodGet,
 		base,
 		nil,
@@ -331,8 +343,37 @@ func TestPublisherCredentialResolutionFailures(t *testing.T) {
 		t.Fatalf("request() error = %v, want %v", err, resolverErr)
 	}
 	var nilPublisher *Publisher
-	if _, err := nilPublisher.resolveCredential(context.Background(), repositoryRef{}); err == nil {
+	if _, err := nilPublisher.resolveCredential(context.Background(), repositoryRef{}, port.CapabilityPullRequests); err == nil {
 		t.Fatal("nil publisher resolved a credential")
+	}
+}
+
+type capabilityRecordingResolver struct {
+	CredentialResolver
+	capability port.CredentialCapability
+}
+
+func (resolver *capabilityRecordingResolver) ResolveCapability(_ context.Context, _ CredentialTarget, capability port.CredentialCapability) (string, error) {
+	resolver.capability = capability
+	return "ghu-capability-routed", nil
+}
+
+func TestPublisherRoutesCapabilityAwareResolvers(t *testing.T) {
+	resolver := &capabilityRecordingResolver{}
+	publisher := New(Options{Resolver: resolver})
+	target := repositoryRef{host: "github.com", owner: "acme", name: "governance"}
+	token, err := publisher.resolveCredential(context.Background(), target, port.CapabilityDeployments)
+	if err != nil || token != "ghu-capability-routed" {
+		t.Fatalf("capability-routed resolveCredential() = (%q, %v)", token, err)
+	}
+	if resolver.capability != port.CapabilityDeployments {
+		t.Fatalf("routed capability = %q", resolver.capability)
+	}
+	// A base resolver without the capability contract keeps serving every
+	// class from its single brokered identity.
+	base := New(Options{Resolver: testCredentialResolver()})
+	if _, err := base.resolveCredential(context.Background(), target, port.CapabilityDeployments); err != nil {
+		t.Fatalf("base resolver capability request = %v", err)
 	}
 }
 
@@ -444,7 +485,7 @@ func TestPublisherHelpersAndBoundaries(t *testing.T) {
 		}, testPublication("https://github.com", false).PullRequest)
 		assertProblem(t, err, problem.CodeExternalCommandFailed)
 
-		_, err = publisher.request(context.Background(), repositoryRef{}, "\n", base, nil)
+		_, err = publisher.request(context.Background(), repositoryRef{}, port.CapabilityPullRequests, "\n", base, nil)
 		assertProblem(t, err, problem.CodeConfigurationInvalid)
 	})
 }
@@ -460,6 +501,7 @@ func testPublication(apiURL string, draft bool) port.PullRequestPublication {
 			Source: source,
 			Target: target,
 			Title:  "ABC-123: add export",
+			Body:   "Summary: Add the export button.\n\nScope and Non-Goals: The export button only.\n\nCommit Series:\n- feat(ABC-123): add export button\n\nRisk and Rollback: Low; revert the commit.\n\nVerification and Review Focus: Unit tests; review the button wiring.",
 			Draft:  draft,
 		},
 	}

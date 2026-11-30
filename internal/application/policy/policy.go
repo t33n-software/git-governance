@@ -5,11 +5,12 @@ package policy
 import (
 	"context"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/cliparam"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 const schemaVersion = 1
@@ -56,13 +57,36 @@ func (SyntaxOnlyKeyPolicy) Status(ctx context.Context, _ port.RepositoryIdentity
 	}, nil
 }
 
+// CommitSigningRequired is the local policy declaration for commit signing:
+// every commit the CLI creates must carry a valid, trusted signature.
+const CommitSigningRequired = "required"
+
 // Description describes the active machine-readable local policy.
 type Description struct {
 	SchemaVersion  int                    `json:"schemaVersion"`
 	KeyPolicy      string                 `json:"keyPolicy"`
+	CommitSigning  string                 `json:"commitSigning"`
 	BranchFamilies []branchapp.FamilyInfo `json:"branchFamilies"`
 	CommitTypes    []string               `json:"commitTypes"`
-	Limits         Limits                 `json:"limits"`
+	// CommitFamilies carries the commit-family selection metadata (label and
+	// description) alongside the plain type list; CommitBodySections carries
+	// the canonical commit-body layout register and MessageScaffoldKinds the
+	// closed value set of the message scaffold endpoint, so machine consumers
+	// discover both from the same registers every other channel renders from.
+	// The JSON contract evolves additively only. Canonical convention:
+	// docs/conventions/cli/compatibility-and-lifecycle.md.
+	CommitFamilies       []CommitFamilyMetadata `json:"commitFamilies"`
+	CommitBodySections   []string               `json:"commitBodySections"`
+	MessageScaffoldKinds []string               `json:"messageScaffoldKinds"`
+	Limits               Limits                 `json:"limits"`
+}
+
+// CommitFamilyMetadata describes one commit family to machine consumers with
+// the same label and description the interactive select surface shows.
+type CommitFamilyMetadata struct {
+	Type        string `json:"type"`
+	Label       string `json:"label"`
+	Description string `json:"description"`
 }
 
 // Limits defines policy bounds for untrusted text inputs.
@@ -73,18 +97,34 @@ type Limits struct {
 	CommitSubjectMaximumRunes int `json:"commitSubjectMaximumRunes"`
 }
 
-// Describe returns the stable local policy contract.
+// Describe returns the stable local policy contract. It is the
+// machine-readable discovery channel (K5) and renders from the same domain
+// registers as every other channel. Canonical convention:
+// docs/conventions/cli/single-source-of-truth.md.
 func Describe() Description {
-	types := commitmsg.Types()
-	commitTypes := make([]string, len(types))
-	for index, kind := range types {
-		commitTypes[index] = kind.String()
+	families := cliparam.CommitTypeMetadata()
+	commitFamilies := make([]CommitFamilyMetadata, 0, len(families))
+	for _, family := range families {
+		commitFamilies = append(commitFamilies, CommitFamilyMetadata{
+			Type:        family.Type.String(),
+			Label:       family.Label,
+			Description: family.Description,
+		})
+	}
+	sections := commitmsg.BodySections()
+	commitBodySections := make([]string, 0, len(sections))
+	for _, section := range sections {
+		commitBodySections = append(commitBodySections, section.Name)
 	}
 	return Description{
-		SchemaVersion:  schemaVersion,
-		KeyPolicy:      "syntax-only",
-		BranchFamilies: branchapp.ListFamilies(),
-		CommitTypes:    commitTypes,
+		SchemaVersion:        schemaVersion,
+		KeyPolicy:            "syntax-only",
+		CommitSigning:        CommitSigningRequired,
+		BranchFamilies:       cliparam.BranchFamilyMetadata(),
+		CommitTypes:          cliparam.CommitType().Values,
+		CommitFamilies:       commitFamilies,
+		CommitBodySections:   commitBodySections,
+		MessageScaffoldKinds: cliparam.MessageScaffoldKind().Values,
 		Limits: Limits{
 			TicketKeyMaximumLength:    32,
 			TicketNumberMaximumLength: 18,

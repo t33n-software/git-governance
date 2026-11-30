@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
 	"github.com/spf13/cobra"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func TestPrePushCommandValidatesHookInputAndManualFallback(t *testing.T) {
@@ -580,6 +580,17 @@ func TestPolicyDoctorAndReportContracts(t *testing.T) {
 			t.Fatalf("doctor authentication error = %v, want %v", err, expected)
 		}
 		assertProblemCode(t, err, problem.CodeGitCommandFailed)
+	})
+
+	t.Run("fails the command when the commit-signing proof is unavailable", func(t *testing.T) {
+		expected := errors.New("canary verification failed")
+		git := newUtilityCommandGit(t, "feature/ABC-123-add-export", nil)
+		git.signingProofErr = expected
+		application := newUtilityCommandApplication(git, &utilityPreferencesStore{}, nil, nil)
+		_, _, err := executeUtilityCommand(t, newDoctorCommand(application), context.Background(), nil)
+		if !errors.Is(err, expected) {
+			t.Fatalf("doctor signing error = %v, want %v", err, expected)
+		}
 	})
 
 	t.Run("stops diagnostics when the command context is cancelled", func(t *testing.T) {

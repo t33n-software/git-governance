@@ -3,13 +3,13 @@ package bootstrap
 import (
 	"strings"
 
-	commitapp "github.com/CyberT33N/git-governance/internal/application/commit"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
 	"github.com/spf13/cobra"
+	commitapp "github.com/t33n-software/git-governance/internal/application/commit"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func newCommitCommand(application *application) *cobra.Command {
@@ -29,7 +29,7 @@ func newCommitCreateCommand(application *application) *cobra.Command {
 		typeRaw             string
 		ticketRaw           string
 		subject             string
-		body                string
+		bodyFile            string
 		breaking            bool
 		breakingDescription string
 		footerSpecs         []string
@@ -42,6 +42,10 @@ func newCommitCreateCommand(application *application) *cobra.Command {
 		Short: "Create a governed commit from explicit staged paths",
 		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
 			services := application.services()
+			body, err := resolveMessageFile(bodyFile, "body-file")
+			if err != nil {
+				return err
+			}
 			repository, err := application.discover(command.Context(), services)
 			if err != nil {
 				return err
@@ -57,6 +61,7 @@ func newCommitCreateCommand(application *application) *cobra.Command {
 			inputs.add("ticket", commitTicket.String())
 			message, err := application.resolveCommitMessage(command.Context(), commitMessageInput{
 				Branch:               currentBranch,
+				Repository:           repository,
 				Family:               typeRaw,
 				Description:          subject,
 				Body:                 body,
@@ -107,23 +112,27 @@ func newCommitCreateCommand(application *application) *cobra.Command {
 			})
 		}),
 	}
-	command.Flags().StringVar(&typeRaw, "type", "", "commit family")
-	command.Flags().StringVar(&ticketRaw, "ticket", "", "ticket ID compatibility check; the current branch is authoritative")
-	command.Flags().StringVar(&subject, "subject", "", "commit description")
-	command.Flags().StringVar(&body, "body", "", "optional commit body")
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerCommitTypeFlag(command, &typeRaw, "")
+	registerTicketIDFlag(command, &ticketRaw, "compatibility check; the current branch is authoritative")
+	registerSubjectFlag(command, &subject, "subject", "")
+	registerBodyFileFlag(command, &bodyFile, "body-file", "mandatory for breaking changes, hotfix-lane commits, release-stabilization branches, and the scratch squash transfer")
 	command.Flags().BoolVar(&breaking, "breaking", false, "mark an incompatible public contract change")
-	command.Flags().StringVar(&breakingDescription, "breaking-description", "", "breaking change migration impact")
-	command.Flags().StringSliceVar(&footerSpecs, "footer", nil, "footer as TOKEN=VALUE; repeatable")
-	command.Flags().StringSliceVar(&stagePaths, "stage", nil, "explicit path to stage; repeatable")
+	registerBreakingDescriptionFlag(command, &breakingDescription, "breaking-description", "")
+	registerFooterFlag(command, &footerSpecs, "footer", "")
+	registerStageFlag(command, &stagePaths)
 	command.Flags().BoolVar(&push, "push", false, "validate and push after committing")
-	command.Flags().StringVar(&baseRaw, "base", "", "explicit base for pre-push validation")
+	registerBaseFlag(command, &baseRaw, "for pre-push validation")
 	return command
 }
 
 func newCommitValidateCommand(application *application) *cobra.Command {
 	var (
 		messageFile string
-		messageRaw  string
 		branchRaw   string
 	)
 	command := &cobra.Command{
@@ -139,7 +148,7 @@ func newCommitValidateCommand(application *application) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			raw, err := readCommitMessage(messageFile, messageRaw)
+			raw, err := readCommitMessage(messageFile)
 			if err != nil {
 				return err
 			}
@@ -166,9 +175,8 @@ func newCommitValidateCommand(application *application) *cobra.Command {
 			})
 		},
 	}
-	command.Flags().StringVar(&messageFile, "message-file", "", "file containing the complete commit message")
-	command.Flags().StringVar(&messageRaw, "message", "", "complete commit message")
-	command.Flags().StringVar(&branchRaw, "branch", "", "branch name; defaults to the current branch")
+	registerCommitMessageFileFlag(command, &messageFile)
+	registerBranchReferenceFlag(command, &branchRaw, "branch", "branch name; defaults to the current branch")
 	return command
 }
 

@@ -3,16 +3,20 @@ package workflow
 import (
 	"context"
 	"errors"
+	"strings"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 // AlignReleaseReconciliationBaseRequest describes a controlled merge of the
-// current integration line into a release-derived reconciliation branch.
+// current integration line into a release-derived reconciliation branch. Body
+// carries the mandatory pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md whenever
+// CreatePullRequest is set.
 type AlignReleaseReconciliationBaseRequest struct {
 	Repository        port.RepositoryIdentity
 	Release           branch.BranchName
@@ -22,6 +26,7 @@ type AlignReleaseReconciliationBaseRequest struct {
 	Draft             bool
 	Resume            bool
 	Prepared          bool
+	Body              string
 	DryRun            bool
 }
 
@@ -39,6 +44,7 @@ type AlignReleaseReconciliationBaseResult struct {
 	Prepared              bool
 	Pushed                bool
 	PublishedURL          string
+	IntegrationLineReturn *IntegrationLineReturn
 	Quality               *port.QualityResult
 	DryRun                bool
 }
@@ -71,6 +77,9 @@ func (service *ReleaseService) AlignReleaseReconciliationBase(
 			"set Push before requesting provider pull-request creation",
 		)
 	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return AlignReleaseReconciliationBaseResult{}, pullRequestBodyRequired()
+	}
 	if request.Resume && request.Prepared {
 		return AlignReleaseReconciliationBaseResult{}, invalidWorkflowInput(
 			"reconciliation-base alignment cannot resume and validate a prepared branch simultaneously",
@@ -79,6 +88,13 @@ func (service *ReleaseService) AlignReleaseReconciliationBase(
 	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
+		return AlignReleaseReconciliationBaseResult{}, err
+	}
+	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
+	if err != nil {
+		return AlignReleaseReconciliationBaseResult{}, err
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, releaseBase); err != nil {
 		return AlignReleaseReconciliationBaseResult{}, err
 	}
 	if _, err := service.branches.Validate(ctx, branchapp.ValidateRequest{
@@ -96,10 +112,6 @@ func (service *ReleaseService) AlignReleaseReconciliationBase(
 			"reconciliation-base alignment may mutate only the checked-out preparation branch",
 			"switch to the requested reconciliation-preparation branch before retrying",
 		)
-	}
-	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
-	if err != nil {
-		return AlignReleaseReconciliationBaseResult{}, err
 	}
 	storedBase, found, err := service.git.WorkflowBase(ctx, repository, request.Branch)
 	if err != nil {
@@ -123,7 +135,7 @@ func (service *ReleaseService) AlignReleaseReconciliationBase(
 		Branch:      request.Branch,
 		Release:     request.Release,
 		Develop:     develop,
-		PullRequest: reconciliationBaseAlignmentPullRequest(request.Branch, develop, request.Draft),
+		PullRequest: reconciliationBaseAlignmentPullRequest(request.Branch, develop, request.Draft, request.Body),
 		Prepared:    request.Prepared,
 		DryRun:      request.DryRun,
 	}
@@ -323,15 +335,16 @@ func (service *ReleaseService) AlignReleaseReconciliationBase(
 	if !request.CreatePullRequest {
 		return result, nil
 	}
-	publishedURL, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
+	published, err := service.tickets.PublishPullRequest(ctx, repository, result.PullRequest)
 	if err != nil {
 		return AlignReleaseReconciliationBaseResult{}, err
 	}
-	result.PublishedURL = publishedURL
+	result.PublishedURL = published.URL
+	result.IntegrationLineReturn = published.IntegrationLineReturn
 	return result, nil
 }
 
-func reconciliationBaseAlignmentPullRequest(worker, develop branch.BranchName, draft bool) port.PullRequest {
+func reconciliationBaseAlignmentPullRequest(worker, develop branch.BranchName, draft bool, body string) port.PullRequest {
 	id, _ := worker.Ticket()
 	slug, _ := worker.Slug()
 	return port.PullRequest{
@@ -339,6 +352,7 @@ func reconciliationBaseAlignmentPullRequest(worker, develop branch.BranchName, d
 		Target: develop,
 		Ticket: id,
 		Title:  id.String() + ": " + slug.String(),
+		Body:   body,
 		Draft:  draft,
 	}
 }

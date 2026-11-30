@@ -1,66 +1,54 @@
 # Changelog: Git-Governance Source-Repository Workflow Adapter
 [INTENT: REFERENCE]
 
+---
+
 ## 1. Scope Metadata
+[INTENT: CONTEXT]
 
 | Field | Value |
-|---|---|
+|-------|-------|
 | Scope Root | `__prompts__/version-control/git/workflow` |
-| Versioning Standard | Semantic Versioning 2.0.0 |
-| Current Version | `1.1.0` |
-| Semver Class | minor |
-| Breaking Change | no for the complete workflow bundle |
-| Ticket Scope | `GOV-42` |
-
-## 2. Version Ledger
-
-| Version | Date | Class | Breaking | Commit Type | Summary |
-|---|---|---|---|---|---|
-| `1.1.0` | `2026-08-08` | minor | no | `feat` | Split the portable binary workflow core from this repository's Go-source adapter; added complete adapter and core metadata plus Help-first drift controls. |
-| `1.0.0` | `2026-08-07` | patch | no | `docs` | Canonicalized the governed workflow prompt and retained the stable Cursor rule entrypoint. |
-
-## 3. Current Version Entry
-
-### 3.1 Version `1.1.0`
-
-**Classification**
-
-| Field | Value |
-|---|---|
+| Versioning Standard | `Semantic Versioning 2.0.0` |
+| Current Version | `1.9.0` |
 | Semver Class | `minor` |
-| Breaking Change | `no` for consumers that retain the complete workflow directory |
-| Compatibility | The stable Cursor symlink continues to resolve to `prompt.md`; the adapter loads the co-located relative core. |
+| Breaking Change | `no` for the complete workflow bundle |
+| Commit Scope | `workflow-adapter` |
+| Ticket Scope | `GOV-156` |
+| Current HEAD Commit Hash | `3d540391edf276fa552fac4d5c39a902c7c772b3` (pre-finalization evidence; the new version entry is intentionally not committed yet) |
 
-**Change Units**
+---
 
-| ID | Category | Breaking | Summary | Affected Surfaces |
-|---|---|---|---|---|
-| CHG-101 | architecture | no | Added a self-contained portable binary-oriented workflow core. | `core/prompt.md` |
-| CHG-102 | adapter | no | Converted `prompt.md` into a relative-core loader and Go source-entrypoint binder. | `prompt.md` |
-| CHG-103 | runtime | no | Replaced duplicated CLI option knowledge with per-endpoint Help-first discovery. | adapter and core prompts |
-| CHG-104 | governance | no | Added explicit state, proof, Scratch and current hotfix delivery capability boundaries to the portable core. | `core/prompt.md` |
-| CHG-105 | docs | no | Added adapter/core conventions, descriptions and version ledgers. | workflow metadata pair and `core/` metadata |
+## 2. Version Ledger Summary
+[INTENT: REFERENCE]
 
-**Consumer Impact**
+| Version Family | Path | Highest Version | Notes |
+|----------------|------|-----------------|-------|
+| `v1` | `changelog/v1.md` | `1.9.0` | Major-family TOC; concrete version leaves descend only through semver-owned child paths |
 
-The complete `workflow/` directory is now the distributable prompt bundle.
-Consumers that previously copied only `prompt.md` must copy the co-located
-`core/` directory as well, because the source adapter intentionally avoids a
-second full workflow copy. The repository's Cursor entrypoint remains stable.
+---
 
-**Commit Alignment**
+## 3. Changelog Index
+[INTENT: REFERENCE]
 
-The final governed commit identifier is intentionally not fabricated before
-the commit exists. Git history is the authoritative commit record after the
-governed commit is created.
+| # | Path | Scope |
+|---|------|-------|
+| 1 | `changelog/v1.md` | Major version family TOC |
+| 2 | `changelog/v1/v1-9-0.md` | Concrete version leaf for `1.9.0` |
+| 3 | `changelog/v1/v1-8-0.md` | Concrete version leaf for `1.8.0` |
+| 4 | `changelog/v1/v1-7-0.md` | Concrete version leaf for `1.7.0` |
+| 5 | `changelog/v1/v1-6-0.md` | Concrete version leaf for `1.6.0` |
+| 6 | `changelog/v1/v1-5-0.md` | Concrete version leaf for `1.5.0` |
+| 7 | `changelog/v1/v1-4-0.md` | Concrete version leaf for `1.4.0` |
+| 8 | `changelog/v1/v1-3-0.md` | Concrete version leaf for `1.3.0` |
+| 9 | `changelog/v1/v1-2-0.md` | Concrete version leaf for `1.2.0` |
+| 10 | `changelog/v1/v1-1-0.md` | Concrete version leaf for `1.1.0` |
+| 11 | `changelog/v1/v1-0-0.md` | Concrete version leaf for `1.0.0` |
 
-### 3.2 Version `1.0.0`
+---
 
-The initial version placed the complete workflow directly in `prompt.md` and
-retained the Cursor entrypoint as a relative symbolic link. That stable
-entrypoint remains intact in version `1.1.0`.
-
-## 4. Versioning Rules
+## 4. Semver Rules
+[INTENT: REFERENCE]
 
 ```text
 patch  = clarification or metadata correction without workflow behavior change
@@ -68,16 +56,29 @@ minor  = backward-compatible workflow capability or bundle-architecture addition
 major  = incompatible removal of a required workflow, authority or safety contract
 ```
 
-## 5. File Index
+---
 
-| Path | Role |
-|---|---|
-| `prompt.md` | Source-repository adapter |
-| `CONVENTIONS.md` | Adapter constraints |
-| `DESCRIPTION.md` | Adapter and core architecture |
-| `CHANGELOG.md` | This adapter ledger |
-| `core/prompt.md` | Portable binary workflow |
-| `core/CONVENTIONS.md` | Core conventions |
-| `core/DESCRIPTION.md` | Core architecture |
-| `core/CHANGELOG.md` | Core ledger |
-| `.cursor/rules/governed-task-to-pr-workflow.mdc` | Stable relative symlink to `prompt.md` |
+## 5. Path Index
+[INTENT: REFERENCE]
+
+| # | Path | Relevance |
+|---|------|-----------|
+| 1 | `CHANGELOG.md` | Root TOC (this file) |
+| 2 | `changelog/v1.md` | Major-family TOC |
+| 3 | `changelog/v1/v1-9-0.md` | Concrete version leaf |
+| 4 | `changelog/v1/v1-8-0.md` | Concrete version leaf |
+| 5 | `changelog/v1/v1-7-0.md` | Concrete version leaf |
+| 6 | `changelog/v1/v1-6-0.md` | Concrete version leaf |
+| 7 | `changelog/v1/v1-5-0.md` | Concrete version leaf |
+| 8 | `changelog/v1/v1-4-0.md` | Concrete version leaf |
+| 9 | `changelog/v1/v1-3-0.md` | Concrete version leaf |
+| 10 | `changelog/v1/v1-2-0.md` | Concrete version leaf |
+| 11 | `changelog/v1/v1-1-0.md` | Concrete version leaf |
+| 12 | `changelog/v1/v1-0-0.md` | Concrete version leaf |
+| 13 | `prompt.md` | Source-repository adapter |
+| 14 | `CONVENTIONS.md` | Adapter constraints |
+| 15 | `DESCRIPTION.md` | Adapter and core architecture (root TOC) |
+| 16 | `core/prompt.md` | Portable binary workflow |
+| 17 | `core/CONVENTIONS.md` | Core conventions |
+| 18 | `core/DESCRIPTION.md` | Core architecture (root TOC) |
+| 19 | `core/CHANGELOG.md` | Core ledger (root TOC) |

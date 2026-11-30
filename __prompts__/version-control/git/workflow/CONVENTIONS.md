@@ -29,7 +29,7 @@ relative to the adapter file. It must not use:
 ```text
 - absolute Windows, Linux or macOS paths;
 - a user home directory;
-- a separately checked-out AI-Base-Rules project;
+- a separately checked-out external rules or knowledge-base project;
 - docs/, business files or source code as workflow-policy dependencies;
 - an external RAG location.
 ```
@@ -89,8 +89,17 @@ binary and are discovered through `--help`.
 The complete adapter-plus-core bundle must enforce all of the following:
 
 ```text
-- Every git-governance endpoint is preceded by its current endpoint-specific
-  --help invocation.
+- Every git-governance endpoint of anchor class S1 (mutating endpoints,
+  lane starts) is preceded by its current endpoint-specific --help
+  invocation; endpoints of class S2 (read-only idempotent, with the marked
+  register exceptions) anchor their help once per open contract epoch, and
+  an invalidation of adapter [1.5] or a rejection of [0.2.3] returns them to
+  per-call duty.
+- The complete contract of every programmatically validated endpoint input
+  lives in that endpoint's current help; the canonical rule is
+  docs/conventions/cli/help-contract.md (Validated inputs are fully
+  specified in the help), to be taken as the reference value. This prompt
+  bundle never restates or copies those details.
 - The agent names the endpoint and workflow purpose, but learns required
   values, flags and validation details from current help and policy output.
 - Only inputs that cannot be discovered from current help, policy or binary
@@ -117,6 +126,7 @@ CONVENTIONS.md  adapter constraints
 DESCRIPTION.md  adapter architecture
 CHANGELOG.md    adapter version history
 core/           portable workflow and its own metadata pair
+prompt-affectedness-guard/  CLI-surface drift guard and its own metadata pair
 ```
 
 The repository's stable Cursor rule entrypoint remains a relative Git symlink

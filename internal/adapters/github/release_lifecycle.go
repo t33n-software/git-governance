@@ -13,13 +13,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 const (
-	releaseWorkflowWaitLimit = 30 * time.Second
-	releasePromotionPageSize = 100
+	releaseWorkflowWaitLimit    = 30 * time.Second
+	releasePromotionPageSize    = 100
+	lifecycleDiagnosticMaxBytes = 4096
 )
 
 var releaseRequestIDGenerator = newReleaseRequestID
@@ -162,14 +163,14 @@ func (publisher *Publisher) DispatchSharedLine(
 		Inputs: inputs,
 	})
 	endpoint := workflowEndpoint(apiBase, repository, request.Workflow, "/dispatches", nil)
-	response, err := publisher.request(ctx, repository, http.MethodPost, endpoint, bytes.NewReader(body))
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return port.SharedLineDispatchResult{}, err
 	}
 	defer response.Body.Close()
 	if !isSuccessfulHTTPStatus(response.StatusCode) {
 		return port.SharedLineDispatchResult{}, lifecycleResponseProblem(
-			response.StatusCode,
+			response,
 			"dispatch the protected-line creation workflow",
 		)
 	}
@@ -239,8 +240,8 @@ func (publisher *Publisher) lifecycleTarget(remoteURL string) (*url.URL, reposit
 	if publisher == nil {
 		return nil, repositoryRef{}, lifecycleConfigurationProblem(
 			"GitHub release lifecycle",
-			"a configured GitHub lifecycle provider",
-			"configure --pull-request-provider github before requesting release dispatch or reconciliation",
+			"a GitHub lifecycle provider derived from the selected remote",
+			"select a remote with a supported hosting identity, or bind an authentication session with auth login github, before requesting release dispatch or reconciliation",
 		)
 	}
 	if publisher.resolver == nil {
@@ -291,7 +292,7 @@ func (publisher *Publisher) waitForWorkflowRun(
 			"event":    {"workflow_dispatch"},
 			"per_page": {"100"},
 		})
-		response, err := publisher.request(waitContext, repository, http.MethodGet, endpoint, nil)
+		response, err := publisher.request(waitContext, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return "", err
 		}
@@ -303,7 +304,7 @@ func (publisher *Publisher) waitForWorkflowRun(
 			return "", decodeErr
 		}
 		if status != http.StatusOK {
-			return "", lifecycleResponseProblem(status, "inspect the protected-line workflow run")
+			return "", lifecycleResponseProblem(response, "inspect the protected-line workflow run")
 		}
 		for _, run := range runs.WorkflowRuns {
 			if !strings.Contains(run.DisplayTitle, requestID) {
@@ -348,13 +349,13 @@ func (publisher *Publisher) mergedPromotion(
 			"state":    {"closed"},
 		}
 		endpoint := repositoryEndpoint(apiBase, repository, "pulls", query)
-		response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+		response, err := publisher.request(ctx, repository, port.CapabilityPullRequests, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return releasePullRequestResponse{}, err
 		}
 		if response.StatusCode != http.StatusOK {
 			_ = response.Body.Close()
-			return releasePullRequestResponse{}, lifecycleResponseProblem(response.StatusCode, "inspect the release promotion pull request")
+			return releasePullRequestResponse{}, lifecycleResponseProblem(response, "inspect the release promotion pull request")
 		}
 		var pullRequests []releasePullRequestResponse
 		decodeErr := decodeResponse(response.Body, &pullRequests)
@@ -435,6 +436,7 @@ func (publisher *Publisher) promotionMergeCommit(
 	response, err := publisher.request(
 		ctx,
 		repository,
+		port.CapabilityPullRequests,
 		http.MethodPost,
 		graphQLPromotionEndpoint(apiBase),
 		bytes.NewReader(body),
@@ -444,7 +446,7 @@ func (publisher *Publisher) promotionMergeCommit(
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
-		return "", lifecycleResponseProblem(response.StatusCode, "resolve the release promotion merge commit")
+		return "", lifecycleResponseProblem(response, "resolve the release promotion merge commit")
 	}
 	var graphQLResponse graphQLPromotionResponse
 	decodeErr := decodeResponse(response.Body, &graphQLResponse)
@@ -505,13 +507,13 @@ func (publisher *Publisher) tagCommit(
 	tag string,
 ) (string, error) {
 	endpoint := repositoryEndpoint(apiBase, repository, "git/ref/tags/"+tag, nil)
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "", lifecycleResponseProblem(response.StatusCode, "inspect the immutable release tag")
+		return "", lifecycleResponseProblem(response, "inspect the immutable release tag")
 	}
 	var reference gitReferenceResponse
 	if err := decodeResponse(response.Body, &reference); err != nil {
@@ -520,13 +522,13 @@ func (publisher *Publisher) tagCommit(
 	object := reference.Object
 	if object.Type == "tag" {
 		tagEndpoint := repositoryEndpoint(apiBase, repository, "git/tags/"+object.SHA, nil)
-		tagResponse, err := publisher.request(ctx, repository, http.MethodGet, tagEndpoint, nil)
+		tagResponse, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, tagEndpoint, nil)
 		if err != nil {
 			return "", err
 		}
 		defer tagResponse.Body.Close()
 		if tagResponse.StatusCode != http.StatusOK {
-			return "", lifecycleResponseProblem(tagResponse.StatusCode, "resolve the annotated release tag")
+			return "", lifecycleResponseProblem(tagResponse, "resolve the annotated release tag")
 		}
 		var annotated gitTagResponse
 		if err := decodeResponse(tagResponse.Body, &annotated); err != nil {
@@ -551,13 +553,13 @@ func (publisher *Publisher) publishedReleaseURL(
 	tag string,
 ) (string, error) {
 	endpoint := repositoryEndpoint(apiBase, repository, "releases/tags/"+tag, nil)
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "", lifecycleResponseProblem(response.StatusCode, "inspect the published GitHub release")
+		return "", lifecycleResponseProblem(response, "inspect the published GitHub release")
 	}
 	var release releaseResponse
 	if err := decodeResponse(response.Body, &release); err != nil {
@@ -573,6 +575,15 @@ func (publisher *Publisher) publishedReleaseURL(
 	return release.HTMLURL, nil
 }
 
+// hasEffectiveReleaseDelta compares the delivered release line with develop.
+//
+// GitHub's compare endpoint accepts branch names — including slashed names
+// such as release/<semver> — and %2F-encoded forms in the {basehead} path
+// segment; live verification on 2026-09-30 confirmed both forms return 200
+// for existing refs. A 404 therefore means the release ref is missing, not a
+// route defect: the delivered line must remain until its reconciliation
+// outcome is recorded (docs/usage/workflows/release-reconciliation.md,
+// REL-R008, REL-R012).
 func (publisher *Publisher) hasEffectiveReleaseDelta(
 	ctx context.Context,
 	apiBase *url.URL,
@@ -580,19 +591,41 @@ func (publisher *Publisher) hasEffectiveReleaseDelta(
 	release string,
 ) (bool, error) {
 	endpoint := repositoryEndpoint(apiBase, repository, "compare/develop..."+release, nil)
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		diagnostic := lifecycleErrorDiagnostic(response)
+		return false, releaseLineNotFoundProblem(release, diagnostic)
+	}
 	if response.StatusCode != http.StatusOK {
-		return false, lifecycleResponseProblem(response.StatusCode, "compare the released line with develop")
+		return false, lifecycleResponseProblem(response, "compare the released line with develop")
 	}
 	var comparison compareResponse
 	if err := decodeResponse(response.Body, &comparison); err != nil {
 		return false, err
 	}
 	return comparison.AheadBy > 0 && len(comparison.Files) > 0, nil
+}
+
+// releaseLineNotFoundProblem is the typed audit record for a missing source
+// ref at the compare stage: repository access and the App session are
+// already proven by the preceding promotion, tag, and release stages, so a
+// 404 deterministically means the delivered release line is absent from the
+// remote — regardless of the concrete cause.
+func releaseLineNotFoundProblem(release, diagnostic string) error {
+	return problem.New(problem.Details{
+		Code:        problem.CodeConfigurationInvalid,
+		Category:    problem.CategoryConfig,
+		Field:       "release line",
+		Actual:      "no " + release + " branch on the remote",
+		Diagnostic:  diagnostic,
+		Expected:    "the delivered release line to remain until its reconciliation outcome is recorded",
+		Rule:        "release lifecycle automation requires the delivered release line for reconciliation",
+		Remediation: "ensure shared-line deletion protection (the organizational ruleset floor) and rerun the backmerge before release-branch cleanup; restore a prematurely removed line through the governed recovery path before recording the reconciliation outcome",
+	})
 }
 
 func workflowEndpoint(
@@ -627,16 +660,69 @@ func newReleaseRequestID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-func lifecycleResponseProblem(status int, operation string) error {
+func lifecycleResponseProblem(response *http.Response, operation string) error {
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
 	return problem.New(problem.Details{
 		Code:        problem.CodeExternalCommandFailed,
 		Category:    problem.CategoryExternal,
 		Field:       "GitHub release lifecycle",
 		Actual:      http.StatusText(status),
+		Diagnostic:  lifecycleErrorDiagnostic(response),
 		Expected:    "a successful GitHub API response",
 		Rule:        "release lifecycle operations must complete through the configured GitHub adapter",
 		Remediation: operation + " after checking GitHub App permissions, workflow availability, and repository access",
 	})
+}
+
+// lifecycleErrorDiagnostic surfaces the provider's own failure message for
+// diagnosability. No redaction occurs: the request is secret-free by
+// construction and the credential is header-isolated, so the provider
+// diagnostic message cannot carry secrets. Canonical rationale:
+// docs/conventions/hosting-platforms/github/workflows/provider-error-diagnostics.md
+func lifecycleErrorDiagnostic(response *http.Response) string {
+	if response == nil || response.Body == nil {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, lifecycleDiagnosticMaxBytes+1))
+	if err != nil {
+		return ""
+	}
+	truncated := len(body) > lifecycleDiagnosticMaxBytes
+	if truncated {
+		body = body[:lifecycleDiagnosticMaxBytes]
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return ""
+	}
+	var envelope struct {
+		Message string `json:"message"`
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(text), &envelope); err == nil {
+		messages := make([]string, 0, len(envelope.Errors)+1)
+		if message := strings.TrimSpace(envelope.Message); message != "" {
+			messages = append(messages, message)
+		}
+		for _, entry := range envelope.Errors {
+			if message := strings.TrimSpace(entry.Message); message != "" {
+				messages = append(messages, message)
+			}
+		}
+		if len(messages) == 0 {
+			return ""
+		}
+		text = strings.Join(messages, "; ")
+	}
+	if truncated {
+		text += " …[truncated]"
+	}
+	return text
 }
 
 func lifecycleConfigurationProblem(field, expected, remediation string) error {

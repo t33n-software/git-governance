@@ -3,47 +3,53 @@
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release cut `
-  --version 2.8.0 `
-  --dispatch
+  workflow release cut `
+  --version 2.8.0
 ```
 
 The CLI validates the requested `release/2.8.0` line and emits an intent for
-the protected `create-protected-line.yml` GitHub Actions workflow. With
-`--dispatch`, the configured GitHub lifecycle adapter starts that workflow,
-waits for its successful correlated run, fetches the remote, and verifies that
-`origin/release/2.8.0` exists. The CLI never creates, switches to, or pushes a
+the protected request controller. It never creates, switches to, or pushes a
 shared `release/*` branch itself.
 
-A successful dispatch response is only transport acknowledgement. The adapter
-accepts a successful HTTP `2xx` dispatch response, then requires the
-correlated workflow run to succeed and the requested remote line to exist
-before it reports the release cut as complete.
+`cut --dispatch` is deliberately rejected outside a dry run. A normal local
+CLI invocation cannot dispatch the protected executor directly because that
+would omit the durable, authorized release-request record.
 
-Without `--dispatch`, `cut` remains an intent-only plan. It is useful for
-review or a manually operated release process, but it does not prove that a
-release line exists and cannot advance the governed release lifecycle.
+The normal path is `release-control.yml` on `main` with
+`operation=release-request`, `kind`, `version`, `ticket_key`, and `ticket`.
+The request job runs in `release-request`, persists a durable request record,
+then dispatches the bound executor. It finishes at
+`awaiting_execution_approval`; it does not poll the executor and does not
+claim that a release line exists.
 
-## Managed broker release control
+## Functional release-control lanes
 
-The repository-local `release-control.yml` workflow is the only supported
-GitHub Actions entrypoint for a managed credential broker. It runs in the
-protected `release` environment and uses GitHub OIDC plus Google Workload
-Identity Federation to obtain a short-lived Cloud Run ID token. The workflow
-passes that token only in process memory to `git-governance`; it never stores a
-GitHub App key, an installation token, or a Google service-account key in
-GitHub.
+The repository does not use one generic `release` environment as a shared
+approval or credential container. Each active controller belongs to one
+functional lane:
 
-Configure these GitHub repository variables:
+| Lane | Controller responsibility | Human approval / credential boundary |
+| --- | --- | --- |
+| `release-request` | Authorize ticket, version, source SHA, target ref, expiry, and idempotency. | Request Authority; no external broker variables. |
+| `release-execution` | Approve and perform at most one request-bound protected ref mutation. | Execution Authority; no external broker variables. |
+| `release-credential-verification` | Prove the private release credential issuer accepts the approved repository and rejects an unapproved one. | Dedicated OIDC/WIF invocation of the release credential issuer. |
+| `release-delivery` | Create the immutable regular-release tag and build, sign, attest, and publish its artifacts. | Delivery approval for controlled `main` source and the immutable tag namespace. |
+| `release-reconciliation` | Publish only a provenance-validated `chore/*` reconciliation candidate and its PR. | Dedicated reconciliation-publisher App and broker. |
+| `hotfix-delivery` | Create and verify a delivered main or support patch tag before artifact dispatch. | Dedicated OIDC/WIF invocation of the hotfix-delivery credential issuer. |
+| `hotfix-propagation` | Publish only a provenance-validated `fix/*` propagation candidate and its PR. | Dedicated hotfix-propagation-publisher App and broker. |
+
+`release-control.yml` uses `release-credential-verification` only for
+`broker-smoke`. Configure only this lane's variables there:
 
 ```text
-GCP_BROKER_URL
-GCP_BROKER_WIF_PROVIDER
-GCP_BROKER_INVOKER_SERVICE_ACCOUNT
+GCP_RELEASE_CREDENTIAL_VERIFICATION_BROKER_URL
+GCP_RELEASE_CREDENTIAL_VERIFICATION_WIF_PROVIDER
+GCP_RELEASE_CREDENTIAL_VERIFICATION_INVOKER_SERVICE_ACCOUNT
 ```
 
-These variables remain scoped to the protected `release` environment and the
-existing release-automation identity.
+The request controller does not receive those variables. It uses only its
+job-scoped GitHub Actions token with `actions: write`, `deployments: write`,
+and `contents: read`; it has no `contents: write` capability.
 
 Reconciliation publication uses the separately protected
 `release-reconciliation` environment and its dedicated publisher identity:
@@ -59,10 +65,80 @@ request publication for a provenance-validated `chore/*` candidate. It has no
 Ruleset bypass, release-line dispatch, workflow-write, administration, or
 shared-line mutation role.
 
+The regular tag controller and `publish-release-artifacts.yml` run in
+`release-delivery`.
+`hotfix-delivery.yml` and the verification job of `hotfix-propagation.yml`
+run in `hotfix-delivery` and consume only:
+
+```text
+GCP_HOTFIX_DELIVERY_BROKER_URL
+GCP_HOTFIX_DELIVERY_WIF_PROVIDER
+GCP_HOTFIX_DELIVERY_INVOKER_SERVICE_ACCOUNT
+```
+
+The propagation-publish job remains in `hotfix-propagation` and consumes only
+its dedicated `GCP_HOTFIX_PROPAGATION_PUBLISHER_*` variables. Do not copy
+broker variables, tokens, PEM values, or authorization headers between lanes.
+
 First dispatch `broker-smoke`. It proves that the broker accepts the approved
-`CyberT33N/git-governance` repository request and rejects an unapproved request
-without printing the returned installation token. Only after that smoke test
-passes may a release owner dispatch `release-cut` with a concrete SemVer value.
+`t33n-software/git-governance` repository request and rejects an unapproved request
+without printing the returned installation token. A release owner then
+authorizes a bound `release-request`; the separately approved
+`release-execution` job performs at most one protected ref mutation.
+
+`execute-protected-line-request.yml` receives only `request_id`. It loads and validates
+the durable record, including ticket, operation, source SHA, target ref,
+expiry, idempotency key, and expected executor. Its automatic, non-human
+finalizer independently checks the executor job and the real remote ref, then
+writes `verified`, `failed`, or `verification_pending`. Only `verified`
+completes a release cut.
+
+The read-only recovery path for an existing `verification_pending` record is a
+bound mode of the executor: dispatch `execute-protected-line-request.yml` with
+the `recovery` input set. It cannot dispatch an executor, push a ref, promote
+a release, tag, publish artifacts, or reconcile branches.
+
+### Required GitHub environments
+
+Before production use, configure the functional lanes named above. Each lane
+must have an explicit branch or tag policy, the required reviewer role,
+administrator bypass disabled, and only its own non-secret variables. At
+minimum:
+
+```text
+release-request
+→ main
+→ Release Request Authority
+
+release-execution
+→ main
+→ Release Execution Authority
+
+release-credential-verification
+→ main
+→ non-mutating release credential verification
+
+release-delivery
+→ main and the controlled immutable tag namespace
+
+hotfix-delivery
+→ main
+→ main or support patch tag and delivery
+
+hotfix-propagation
+→ main
+→ provenance-validated fix/* candidate publication
+
+release-reconciliation
+→ main
+→ provenance-validated chore/* candidate publication
+```
+
+The normal finalizer intentionally has no reviewer environment because it is
+read-only technical evidence rather than a third human approval. The request
+and execution authorities must be distinct. If a single-person exception is
+unavoidable, it must be explicitly recorded as a reduced separation-of-duties
+exception; it is not an implicit fallback.
 
 ## Managed reconciliation control
 
@@ -82,10 +158,10 @@ and only then creates or validates the non-shared `chore/*` preparation
 candidate. It never mutates `release/<semver>` or `develop` directly.
 
 For a delivered release whose Backmerge target requires a current PR head,
-dispatch `reconciliation-align` from the workflow on `main` with `release`,
-`ticket_key`, `ticket`, and `slug`. The workflow builds the trusted
-control-plane binary before it switches the repository to the release-derived
-preparation branch. It obtains a masked, short-lived installation token for the
+dispatch `reconciliation-align` from `release-reconciliation.yml` on `main`
+with `release`, `ticket_key`, `ticket`, and `slug`. The workflow builds the
+trusted control-plane binary before it switches the repository to the
+release-derived preparation branch. It obtains a masked, short-lived installation token for the
 ephemeral Git transport, removes that transport configuration before job exit,
 and uses the binary to create, align, validate, push, and publish the reviewed
 Preparation-Branch PR to `develop`.
@@ -144,7 +220,7 @@ stabilization branch from the frozen line, then run the dedicated alignment:
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release align-promotion-base `
+  workflow release align-promotion-base `
   --release release/2.8.0 `
   --push `
   --create-pull-request
@@ -164,7 +240,7 @@ explicitly, then continue through the CLI:
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release align-promotion-base `
+  workflow release align-promotion-base `
   --release release/2.8.0 `
   --resume `
   --push `
@@ -190,7 +266,7 @@ request through GitHub, use explicit provider configuration and confirmation:
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release promote `
+  workflow release promote `
   --release release/2.8.0 `
   --create-pull-request
 ```
@@ -206,7 +282,7 @@ were published successfully.
 
 ```powershell
 git governance --interactive never --output json --yes `
-  --pull-request-provider github workflow release backmerge `
+  workflow release backmerge `
   --release release/2.8.0 `
   --create-pull-request
 ```
@@ -218,6 +294,11 @@ The command verifies those delivery facts with GitHub and compares
   `release/2.8.0 -> develop` PR.
 - `status=not-required`: no effective release-only delta remains, so it
   creates no empty PR. Record this result before release-branch cleanup.
+
+After a locally created pull request — promotion, backmerge, stabilization, or
+base alignment — the workspace returns to the `develop` integration line; see
+[the ticket publication transition](tickets/publish.md). Protected server-side
+controllers never switch their ephemeral checkout.
 
 When Develop requires a current pull-request head, do not update the delivered
 release line. First create a `release-prep` stabilization branch from the
@@ -248,19 +329,20 @@ quality gates, and opens a merge-commit PR from that branch to Develop. It
 never updates `release/2.8.0`.
 
 For the protected production path, dispatch `reconciliation-align` from
-`release-control.yml` on `main`. The workflow builds the trusted control-plane
-binary before it creates the release-derived preparation branch, then aligns
-that branch and opens the reviewed PR to Develop. Do not use a local Device
-Flow session, GitHub **Update branch**, or a direct Develop-to-Release merge
-as a substitute.
+`release-reconciliation.yml` on `main`. The workflow builds the trusted
+control-plane binary before it creates the release-derived preparation branch,
+then aligns that branch and opens the reviewed PR to Develop. Do not use a
+local Device Flow session, GitHub **Update branch**, or a direct
+Develop-to-Release merge as a substitute.
 
 See [release reconciliation](release-reconciliation.md) for the complete
 state and evidence contract.
 
-Use a least-privileged release-automation identity for protected-line dispatch
-and delivery verification. A managed credential broker is the preferred
-non-interactive mechanism; publication and dispatch never start login
-implicitly. See [GitHub App authentication](../authentication.md).
+Use the separate least-privilege controller identities for request,
+execution, and finalization. The executor has only the ref-mutation
+permission needed for its bound request; the finalizer has no ref-write
+permission. Neither path starts a browser login. See
+[GitHub App authentication](../authentication.md).
 
 After the protected `release/<semver> -> main` pull request merges, GitHub
 Actions creates the immutable annotated `v<semver>` tag at that exact merge
@@ -269,13 +351,11 @@ The local CLI never tags or pushes `main`.
 
 ## Support line
 ```powershell
-git governance --yes --pull-request-provider github workflow release support `
-  --version 2.8 `
-  --dispatch
+git governance --yes workflow release support `
+  --version 2.8
 ```
 
 The command requires a matching `v2.8.<patch>` release tag on `origin/main`
-and dispatches the same protected-line workflow. The privileged workflow
-creates and the CLI verifies the remote support line from the tagged
-`origin/main` revision; support lines cannot be created from an untagged
-integration state.
+and emits an intent. A governed `release-request` with `kind=support` binds
+the tagged `main` source SHA and `support/<major.minor>` target before the
+separately authorized executor can create the remote support line.

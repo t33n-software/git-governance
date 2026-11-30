@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/application/workflow"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/application/workflow"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 type workflowCommandCoverageGit struct {
@@ -614,7 +614,7 @@ func TestWorkflowCommandsAttachInputsToPostValidationFailures(t *testing.T) {
 	}{
 		{
 			name:    "ticket start includes scratch slug",
-			current: "feature/ABC-123-add-export",
+			current: "develop",
 			args: []string{
 				"workflow", "ticket", "start",
 				"--family", "feature", "--key", "ABC", "--ticket", "123", "--slug", "add-export",
@@ -685,11 +685,27 @@ func TestWorkflowCommandsAttachInputsToPostValidationFailures(t *testing.T) {
 	})
 }
 
-func TestReleasePromotionAndBackmergeAttachInputsToPublisherFailures(t *testing.T) {
-	publishErr := errors.New("publisher unavailable")
+func TestReleasePromotionAndBackmergeRequireTheMandatoryDescription(t *testing.T) {
 	for _, arguments := range [][]string{
 		{"workflow", "release", "promote", "--release", "release/2.8.0", "--create-pull-request", "--yes"},
 		{"workflow", "release", "backmerge", "--release", "release/2.8.0", "--create-pull-request", "--yes"},
+	} {
+		arguments := arguments
+		t.Run(strings.Join(arguments[2:3], "-"), func(t *testing.T) {
+			runtime := commandRuntime(newWorkflowCommandCoverageGit(t, "feature/ABC-123-add-export", nil))
+			runtime.Publisher = workflowFailurePublisher{err: errors.New("publisher unavailable")}
+			command := NewWithRuntime(BuildInfo{Version: "test"}, runtime)
+			_, err := executeBootstrapCommand(t, command, append([]string{"--interactive", "never", "--output", "json"}, arguments...)...)
+			assertProblemCode(t, err, problem.CodeInvalidInput)
+		})
+	}
+}
+
+func TestReleasePromotionAndBackmergeAttachInputsToPublisherFailures(t *testing.T) {
+	publishErr := errors.New("publisher unavailable")
+	for _, arguments := range [][]string{
+		{"workflow", "release", "promote", "--release", "release/2.8.0", "--create-pull-request", "--yes", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections)},
+		{"workflow", "release", "backmerge", "--release", "release/2.8.0", "--create-pull-request", "--yes", "--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections)},
 	} {
 		arguments := arguments
 		t.Run(strings.Join(arguments[2:3], "-"), func(t *testing.T) {

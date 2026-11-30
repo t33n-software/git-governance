@@ -5,26 +5,31 @@ import (
 	"regexp"
 	"strings"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/hotfix"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/application/ticketalloc"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/hotfix"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/releaserequest"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 // ReleaseService owns the bounded hotfix, release, support, and release
 // backmerge workflows.
 type ReleaseService struct {
-	branches            *branchapp.Service
-	git                 port.GitRepository
-	publisher           port.PullRequestPublisher
-	lifecycle           port.ReleaseLifecycleProvider
-	hotfix              port.MainHotfixLifecycleProvider
-	tickets             *TicketService
-	quality             port.QualityRunner
-	records             port.HotfixReleaseRecordStore
-	manifestPublication bool
+	branches              *branchapp.Service
+	git                   port.GitRepository
+	publisher             port.PullRequestPublisher
+	lifecycle             port.ReleaseLifecycleProvider
+	protectedRequests     port.ProtectedLineRequestProvider
+	hotfix                port.MainHotfixLifecycleProvider
+	tickets               *TicketService
+	quality               port.QualityRunner
+	records               port.HotfixReleaseRecordStore
+	allocation            *ticketalloc.Service
+	manifestPublication   bool
+	integrationLineReturn bool
 }
 
 var commitIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
@@ -56,6 +61,17 @@ func NewReleaseService(branches *branchapp.Service, git port.GitRepository, publ
 	}
 }
 
+// WithTicketAllocation wires the fail-closed ticket-number allocation gate
+// into the protected-line request workflow: the requested number is
+// validated against a fresh full-surface inventory immediately before the
+// durable request record binds it. These records consume ticket numbers
+// without any pull request, so no branch or pull-request surface can make
+// them visible. An unwired gate fails closed.
+func (service *ReleaseService) WithTicketAllocation(allocation *ticketalloc.Service) *ReleaseService {
+	service.allocation = allocation
+	return service
+}
+
 // WithTicketService wires publication behavior into release workflows without
 // making the release service depend on the CLI delivery layer.
 func (service *ReleaseService) WithTicketService(tickets *TicketService) *ReleaseService {
@@ -77,6 +93,15 @@ func (service *ReleaseService) WithHotfixManifestPublication(enabled bool) *Rele
 	return service
 }
 
+// WithIntegrationLineReturn enables the governed post-publication transition
+// of the local workspace back to the develop integration line. Server-side
+// controller compositions leave it disabled so an ephemeral checkout is never
+// switched after a publication.
+func (service *ReleaseService) WithIntegrationLineReturn(enabled bool) *ReleaseService {
+	service.integrationLineReturn = enabled
+	return service
+}
+
 // WithHotfixReleaseRecordStore wires the repository-local, reviewed release
 // record reader into main hotfix publication validation.
 func (service *ReleaseService) WithHotfixReleaseRecordStore(records port.HotfixReleaseRecordStore) *ReleaseService {
@@ -88,6 +113,13 @@ func (service *ReleaseService) WithHotfixReleaseRecordStore(records port.HotfixR
 // and release-delivery verification into release workflows.
 func (service *ReleaseService) WithReleaseLifecycleProvider(provider port.ReleaseLifecycleProvider) *ReleaseService {
 	service.lifecycle = provider
+	return service
+}
+
+// WithProtectedLineRequestProvider wires the durable request, execution, and
+// finalization boundary into protected release and support-line workflows.
+func (service *ReleaseService) WithProtectedLineRequestProvider(provider port.ProtectedLineRequestProvider) *ReleaseService {
+	service.protectedRequests = provider
 	return service
 }
 
@@ -136,6 +168,9 @@ func (service *ReleaseService) StartHotfix(ctx context.Context, request StartHot
 	}
 	if !request.DryRun && service.git == nil {
 		return branchapp.CreateResult{}, internalDependencyError("Git repository")
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, base); err != nil {
+		return branchapp.CreateResult{}, err
 	}
 	switchToBranch := true
 	result, err := service.branches.Create(ctx, branchapp.CreateRequest{
@@ -344,6 +379,189 @@ type CutReleaseRequest struct {
 	Repository port.RepositoryIdentity
 	Version    branch.SemanticVersion
 	DryRun     bool
+}
+
+// RequestProtectedLineRequest describes a request-controller authorization for
+// one release or support-line mutation.
+type RequestProtectedLineRequest struct {
+	Repository  port.RepositoryIdentity
+	Ticket      ticket.ID
+	Operation   releaserequest.Operation
+	Version     string
+	Requester   string
+	ParentRunID string
+	DryRun      bool
+}
+
+// RequestProtectedLineResult exposes the durable request record and the
+// derived protected-line intent. It deliberately does not claim that the
+// protected line already exists.
+type RequestProtectedLineResult struct {
+	Intent  SharedLineIntent
+	Request port.ProtectedLineRequestResult
+	DryRun  bool
+}
+
+// RequestProtectedLine authorizes and persists one request before dispatching
+// the execution workflow. The request controller cannot mutate a shared line.
+func (service *ReleaseService) RequestProtectedLine(
+	ctx context.Context,
+	request RequestProtectedLineRequest,
+) (RequestProtectedLineResult, error) {
+	if service.git == nil {
+		return RequestProtectedLineResult{}, internalDependencyError("Git repository")
+	}
+	if service.protectedRequests == nil {
+		return RequestProtectedLineResult{}, internalDependencyError("protected-line request provider")
+	}
+	if service.allocation == nil {
+		return RequestProtectedLineResult{}, ticketalloc.GateUnavailable()
+	}
+	if request.Ticket.Key().String() == "" || request.Ticket.Number().String() == "" {
+		return RequestProtectedLineResult{}, invalidWorkflowInput(
+			"a ticket-bound release request",
+			"bind the protected-line request to its governing ticket before authorization",
+		)
+	}
+	repository, err := normalizeWorkflowRepository(request.Repository)
+	if err != nil {
+		return RequestProtectedLineResult{}, err
+	}
+	intent, err := service.protectedLineIntent(ctx, repository, request.Operation, request.Version, request.DryRun)
+	if err != nil {
+		return RequestProtectedLineResult{}, err
+	}
+	if request.DryRun {
+		return RequestProtectedLineResult{Intent: intent, DryRun: true}, nil
+	}
+	remoteURL, err := service.git.RemoteURL(ctx, repository)
+	if err != nil {
+		return RequestProtectedLineResult{}, err
+	}
+	if err := service.allocation.ValidateFree(ctx, repository, request.Ticket); err != nil {
+		return RequestProtectedLineResult{}, err
+	}
+	authorized, err := service.protectedRequests.AuthorizeProtectedLineRequest(ctx, port.ProtectedLineRequestAuthorization{
+		Repository:  repository,
+		RemoteURL:   remoteURL,
+		Ticket:      request.Ticket,
+		Operation:   request.Operation,
+		Version:     request.Version,
+		Source:      intent.Source.Branch(),
+		Target:      intent.Branch,
+		Requester:   request.Requester,
+		ParentRunID: request.ParentRunID,
+	})
+	if err != nil {
+		return RequestProtectedLineResult{}, err
+	}
+	return RequestProtectedLineResult{Intent: intent, Request: authorized}, nil
+}
+
+// AuthorizeProtectedLineExecution validates the durable request immediately
+// before the executor is permitted to mutate its one protected target.
+func (service *ReleaseService) AuthorizeProtectedLineExecution(
+	ctx context.Context,
+	repository port.RepositoryIdentity,
+	requestID string,
+	executorRunID string,
+) (port.ProtectedLineExecutionPlan, error) {
+	if service.git == nil {
+		return port.ProtectedLineExecutionPlan{}, internalDependencyError("Git repository")
+	}
+	if service.protectedRequests == nil {
+		return port.ProtectedLineExecutionPlan{}, internalDependencyError("protected-line request provider")
+	}
+	normalized, err := normalizeWorkflowRepository(repository)
+	if err != nil {
+		return port.ProtectedLineExecutionPlan{}, err
+	}
+	remoteURL, err := service.git.RemoteURL(ctx, normalized)
+	if err != nil {
+		return port.ProtectedLineExecutionPlan{}, err
+	}
+	return service.protectedRequests.AuthorizeProtectedLineExecution(ctx, port.ProtectedLineExecutionAuthorization{
+		Repository:    normalized,
+		RemoteURL:     remoteURL,
+		RequestID:     requestID,
+		ExecutorRunID: executorRunID,
+	})
+}
+
+// FinalizeProtectedLineRequest performs a read-only provider verification of
+// one correlated execution and persists only its final audit state.
+func (service *ReleaseService) FinalizeProtectedLineRequest(
+	ctx context.Context,
+	repository port.RepositoryIdentity,
+	requestID string,
+	executorRunID string,
+	recovery bool,
+) (port.ProtectedLineFinalizationResult, error) {
+	if service.git == nil {
+		return port.ProtectedLineFinalizationResult{}, internalDependencyError("Git repository")
+	}
+	if service.protectedRequests == nil {
+		return port.ProtectedLineFinalizationResult{}, internalDependencyError("protected-line request provider")
+	}
+	normalized, err := normalizeWorkflowRepository(repository)
+	if err != nil {
+		return port.ProtectedLineFinalizationResult{}, err
+	}
+	remoteURL, err := service.git.RemoteURL(ctx, normalized)
+	if err != nil {
+		return port.ProtectedLineFinalizationResult{}, err
+	}
+	return service.protectedRequests.FinalizeProtectedLineRequest(ctx, port.ProtectedLineFinalizationRequest{
+		Repository:    normalized,
+		RemoteURL:     remoteURL,
+		RequestID:     requestID,
+		ExecutorRunID: executorRunID,
+		Recovery:      recovery,
+	})
+}
+
+func (service *ReleaseService) protectedLineIntent(
+	ctx context.Context,
+	repository port.RepositoryIdentity,
+	operation releaserequest.Operation,
+	version string,
+	dryRun bool,
+) (SharedLineIntent, error) {
+	switch operation {
+	case releaserequest.OperationRelease:
+		releaseVersion, err := branch.ParseSemanticVersion(version)
+		if err != nil {
+			return SharedLineIntent{}, err
+		}
+		result, err := service.CutRelease(ctx, CutReleaseRequest{
+			Repository: repository,
+			Version:    releaseVersion,
+			DryRun:     dryRun,
+		})
+		if err != nil {
+			return SharedLineIntent{}, err
+		}
+		return result.Intent, nil
+	case releaserequest.OperationSupport:
+		supportVersion, err := branch.ParseSupportVersion(version)
+		if err != nil {
+			return SharedLineIntent{}, err
+		}
+		result, err := service.PrepareSupport(ctx, PrepareSupportRequest{
+			Repository: repository,
+			Version:    supportVersion,
+			DryRun:     dryRun,
+		})
+		if err != nil {
+			return SharedLineIntent{}, err
+		}
+		return result.Intent, nil
+	default:
+		return SharedLineIntent{}, invalidWorkflowInput(
+			"a release or support protected-line operation",
+			"select release for develop-derived cuts or support for a released main line",
+		)
+	}
 }
 
 // SharedLineIntent describes a privileged CI operation that creates a remote
@@ -561,6 +779,9 @@ func (service *ReleaseService) CreateReleaseStabilization(ctx context.Context, r
 	if !request.DryRun && service.git == nil {
 		return branchapp.CreateResult{}, internalDependencyError("Git repository")
 	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, base); err != nil {
+		return branchapp.CreateResult{}, err
+	}
 	result, err := service.branches.Create(ctx, branchapp.CreateRequest{
 		Repository:      repository,
 		Family:          family,
@@ -583,21 +804,26 @@ func (service *ReleaseService) CreateReleaseStabilization(ctx context.Context, r
 }
 
 // PrepareReleasePromotionRequest describes a provider-neutral release-to-main
-// pull request after release stabilization and approval.
+// pull request after release stabilization and approval. Body carries the
+// mandatory pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md whenever
+// CreatePullRequest is set.
 type PrepareReleasePromotionRequest struct {
 	Repository        port.RepositoryIdentity
 	Release           branch.BranchName
 	CreatePullRequest bool
 	Draft             bool
+	Body              string
 	DryRun            bool
 }
 
 // PrepareReleasePromotionResult exposes the release-to-main pull request
 // intent and optional provider result.
 type PrepareReleasePromotionResult struct {
-	PullRequest  port.PullRequest
-	PublishedURL string
-	DryRun       bool
+	PullRequest           port.PullRequest
+	PublishedURL          string
+	IntegrationLineReturn *IntegrationLineReturn
+	DryRun                bool
 }
 
 // PrepareReleasePromotion prepares release/<semver> -> main. It does not tag,
@@ -609,8 +835,18 @@ func (service *ReleaseService) PrepareReleasePromotion(ctx context.Context, requ
 			"select the frozen release line approved for promotion",
 		)
 	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return PrepareReleasePromotionResult{}, pullRequestBodyRequired()
+	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
+		return PrepareReleasePromotionResult{}, err
+	}
+	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
+	if err != nil {
+		return PrepareReleasePromotionResult{}, err
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, releaseBase); err != nil {
 		return PrepareReleasePromotionResult{}, err
 	}
 	version, _ := request.Release.ReleaseVersion()
@@ -619,6 +855,7 @@ func (service *ReleaseService) PrepareReleasePromotion(ctx context.Context, requ
 			Source: request.Release,
 			Target: mustMain(),
 			Title:  "Release " + version.String() + " into main",
+			Body:   request.Body,
 			Draft:  request.Draft,
 		},
 		DryRun: request.DryRun,
@@ -626,30 +863,36 @@ func (service *ReleaseService) PrepareReleasePromotion(ctx context.Context, requ
 	if request.DryRun || !request.CreatePullRequest {
 		return result, nil
 	}
-	publishedURL, err := publishPullRequest(ctx, service.git, service.publisher, repository, result.PullRequest)
+	publication, err := publishPullRequest(ctx, service.git, service.publisher, repository, result.PullRequest, service.integrationLineReturn)
 	if err != nil {
 		return PrepareReleasePromotionResult{}, err
 	}
-	result.PublishedURL = publishedURL
+	result.PublishedURL = publication.URL
+	result.IntegrationLineReturn = publication.IntegrationLineReturn
 	return result, nil
 }
 
 // PrepareReleaseBackmergeRequest describes provider-neutral release backmerge
-// preparation after a release has been approved.
+// preparation after a release has been approved. Body carries the mandatory
+// pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md whenever
+// CreatePullRequest is set.
 type PrepareReleaseBackmergeRequest struct {
 	Repository        port.RepositoryIdentity
 	Release           branch.BranchName
 	CreatePullRequest bool
 	Draft             bool
+	Body              string
 	DryRun            bool
 }
 
 // PrepareReleaseBackmergeResult exposes the PR intent and optional published
 // URL. The workflow never directly mutates develop.
 type PrepareReleaseBackmergeResult struct {
-	PullRequest  port.PullRequest
-	PublishedURL string
-	DryRun       bool
+	PullRequest           port.PullRequest
+	PublishedURL          string
+	IntegrationLineReturn *IntegrationLineReturn
+	DryRun                bool
 }
 
 // ReleaseBackmergeStatus distinguishes a dry-run plan, an actionable
@@ -663,11 +906,15 @@ const (
 )
 
 // AssessReleaseBackmergeRequest describes the delivery-gated reconciliation
-// decision for a completed release line.
+// decision for a completed release line. Body carries the mandatory
+// pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md for the case that the
+// assessment yields a required backmerge pull request.
 type AssessReleaseBackmergeRequest struct {
 	Repository port.RepositoryIdentity
 	Release    branch.BranchName
 	Draft      bool
+	Body       string
 	DryRun     bool
 }
 
@@ -688,11 +935,21 @@ func (service *ReleaseService) PrepareReleaseBackmerge(ctx context.Context, requ
 			"select the completed release branch to merge back into develop",
 		)
 	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return PrepareReleaseBackmergeResult{}, pullRequestBodyRequired()
+	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
 		return PrepareReleaseBackmergeResult{}, err
 	}
-	pullRequest := releaseBackmergePullRequest(request.Release, request.Draft)
+	releaseBase, err := branch.NewTargetBase(repository.Remote, request.Release)
+	if err != nil {
+		return PrepareReleaseBackmergeResult{}, err
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, releaseBase); err != nil {
+		return PrepareReleaseBackmergeResult{}, err
+	}
+	pullRequest := releaseBackmergePullRequest(request.Release, request.Draft, request.Body)
 	result := PrepareReleaseBackmergeResult{
 		PullRequest: pullRequest,
 		DryRun:      request.DryRun,
@@ -700,11 +957,12 @@ func (service *ReleaseService) PrepareReleaseBackmerge(ctx context.Context, requ
 	if request.DryRun || !request.CreatePullRequest {
 		return result, nil
 	}
-	publishedURL, err := publishPullRequest(ctx, service.git, service.publisher, repository, pullRequest)
+	publication, err := publishPullRequest(ctx, service.git, service.publisher, repository, pullRequest, service.integrationLineReturn)
 	if err != nil {
 		return PrepareReleaseBackmergeResult{}, err
 	}
-	result.PublishedURL = publishedURL
+	result.PublishedURL = publication.URL
+	result.IntegrationLineReturn = publication.IntegrationLineReturn
 	return result, nil
 }
 
@@ -726,7 +984,7 @@ func (service *ReleaseService) AssessReleaseBackmerge(
 		return AssessReleaseBackmergeResult{}, err
 	}
 	prepared := PrepareReleaseBackmergeResult{
-		PullRequest: releaseBackmergePullRequest(request.Release, request.Draft),
+		PullRequest: releaseBackmergePullRequest(request.Release, request.Draft, request.Body),
 		DryRun:      request.DryRun,
 	}
 	if request.DryRun {
@@ -774,18 +1032,22 @@ func (service *ReleaseService) AssessReleaseBackmerge(
 	}, nil
 }
 
-func releaseBackmergePullRequest(release branch.BranchName, draft bool) port.PullRequest {
+func releaseBackmergePullRequest(release branch.BranchName, draft bool, body string) port.PullRequest {
 	releaseVersion, _ := release.ReleaseVersion()
 	return port.PullRequest{
 		Source: release,
 		Target: mustDevelop(),
 		Title:  "Backmerge release " + releaseVersion.String() + " into develop",
+		Body:   body,
 		Draft:  draft,
 	}
 }
 
 // PropagateHotfixRequest describes an explicit forward-port or backport of one
-// already-reviewed hotfix commit into another active line.
+// already-reviewed hotfix commit into another active line. Body carries the
+// mandatory pull-request description required by
+// docs/conventions/pull-requests/description-mandate.md whenever
+// CreatePullRequest is set.
 type PropagateHotfixRequest struct {
 	Repository        port.RepositoryIdentity
 	Source            branch.BranchName
@@ -795,6 +1057,7 @@ type PropagateHotfixRequest struct {
 	Push              bool
 	CreatePullRequest bool
 	Draft             bool
+	Body              string
 	DryRun            bool
 }
 
@@ -831,6 +1094,9 @@ func (service *ReleaseService) PropagateHotfix(ctx context.Context, request Prop
 	if err := ValidateCommitID(request.CommitID); err != nil {
 		return PropagateHotfixResult{}, err
 	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return PropagateHotfixResult{}, pullRequestBodyRequired()
+	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
 		return PropagateHotfixResult{}, err
@@ -846,6 +1112,9 @@ func (service *ReleaseService) PropagateHotfix(ctx context.Context, request Prop
 	}
 	base, err := branch.NewTargetBase(repository.Remote, request.TargetLine)
 	if err != nil {
+		return PropagateHotfixResult{}, err
+	}
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, base); err != nil {
 		return PropagateHotfixResult{}, err
 	}
 	switchToBranch := true
@@ -871,6 +1140,7 @@ func (service *ReleaseService) PropagateHotfix(ctx context.Context, request Prop
 				Target: request.TargetLine,
 				Ticket: sourceTicket,
 				Title:  sourceTicket.String() + ": " + slug.String(),
+				Body:   request.Body,
 				Draft:  request.Draft,
 			},
 			DryRun: true,
@@ -894,6 +1164,7 @@ func (service *ReleaseService) PropagateHotfix(ctx context.Context, request Prop
 		Push:              request.Push,
 		CreatePullRequest: request.CreatePullRequest,
 		Draft:             request.Draft,
+		Body:              request.Body,
 	})
 	if err != nil {
 		return PropagateHotfixResult{}, err
@@ -957,6 +1228,9 @@ func (service *ReleaseService) PropagateHotfixManifest(
 	}
 	slug := resolveManifestPropagationSlug(request.Slug, request.TargetLine)
 	base, _ := branch.NewTargetBase(repository.Remote, request.TargetLine)
+	if err := requireTaskWorktreeAtBase(ctx, service.git, repository, base); err != nil {
+		return PropagateHotfixManifestResult{}, err
+	}
 	sourceTicket, _ := request.Source.Ticket()
 	switchToBranch := true
 	created, err := service.branches.Create(ctx, branchapp.CreateRequest{
@@ -997,7 +1271,7 @@ func (service *ReleaseService) PropagateHotfixManifest(
 		return PropagateHotfixManifestResult{}, err
 	}
 	if request.Publish {
-		publication, err := service.publishHotfixManifestCandidate(ctx, repository, result.Branch.Name, request.TargetLine)
+		publication, err := service.publishHotfixManifestCandidate(ctx, repository, record, result.Branch.Name, request.TargetLine)
 		if err != nil {
 			return PropagateHotfixManifestResult{}, err
 		}
@@ -1106,7 +1380,7 @@ func (service *ReleaseService) ResumeHotfixManifestPropagation(
 		return PropagateHotfixManifestResult{}, err
 	}
 	if request.Publish {
-		publication, err := service.publishHotfixManifestCandidate(ctx, repository, result.Branch.Name, request.TargetLine)
+		publication, err := service.publishHotfixManifestCandidate(ctx, repository, record, result.Branch.Name, request.TargetLine)
 		if err != nil {
 			return PropagateHotfixManifestResult{}, err
 		}
@@ -1162,6 +1436,7 @@ func (service *ReleaseService) applyHotfixManifest(
 func (service *ReleaseService) publishHotfixManifestCandidate(
 	ctx context.Context,
 	repository port.RepositoryIdentity,
+	record hotfix.ReleaseRecord,
 	candidate branch.BranchName,
 	target branch.BranchName,
 ) (PublishTicketResult, error) {
@@ -1178,7 +1453,8 @@ func (service *ReleaseService) publishHotfixManifestCandidate(
 	if err != nil {
 		return PublishTicketResult{}, err
 	}
-	pullRequest := newTicketPullRequest(candidate, target, false)
+	body := hotfixManifestPullRequestBody(record, target)
+	pullRequest := newTicketPullRequest(candidate, target, false, body)
 	if err := service.tickets.PreflightPullRequest(ctx, repository, pullRequest); err != nil {
 		return PublishTicketResult{}, err
 	}
@@ -1190,7 +1466,26 @@ func (service *ReleaseService) publishHotfixManifestCandidate(
 		WorkflowManaged:   true,
 		Push:              true,
 		CreatePullRequest: true,
+		Body:              body,
 	})
+}
+
+// hotfixManifestPullRequestBody composes the mandatory pull-request
+// description from the reviewed release record; the record is the content
+// source of truth for the server-side propagation publisher boundary. The
+// canonical section layout is owned by
+// docs/conventions/pull-requests/description-mandate.md.
+func hotfixManifestPullRequestBody(record hotfix.ReleaseRecord, target branch.BranchName) string {
+	manifest := record.Manifest()
+	series := make([]string, 0, len(manifest))
+	for _, commitID := range manifest {
+		series = append(series, "- "+commitID)
+	}
+	return "## Summary\n\nPropagate the reviewed hotfix " + record.Ticket().String() + " manifest into " + target.String() + ".\n\n" +
+		"## Scope and Non-Goals\n\nApplies exactly the ordered reviewed manifest onto " + target.String() + "; no new changes are introduced.\n\n" +
+		"## Commit Series\n\n" + strings.Join(series, "\n") + "\n\n" +
+		"## Risk and Rollback\n\nControlled propagation of the reviewed hotfix for incident " + record.Incident() + "; rollback reverts the propagated series on " + target.String() + ".\n\n" +
+		"## Verification and Review Focus\n\nThe reviewed release record, the ordered manifest, and the final quality gate bound the candidate; review the manifest order and the target-line selection."
 }
 
 func hotfixManifestPublicationUnavailable() error {
@@ -1259,6 +1554,7 @@ type ResumeHotfixPropagationRequest struct {
 	Push              bool
 	CreatePullRequest bool
 	Draft             bool
+	Body              string
 }
 
 // ResumeHotfixPropagation continues only a known propagation branch whose
@@ -1303,6 +1599,9 @@ func (service *ReleaseService) ResumeHotfixPropagation(
 			"pull-request creation requires an explicit propagation branch push",
 			"set Push before requesting provider pull-request creation",
 		)
+	}
+	if request.CreatePullRequest && strings.TrimSpace(request.Body) == "" {
+		return PropagateHotfixResult{}, pullRequestBodyRequired()
 	}
 	repository, err := normalizeWorkflowRepository(request.Repository)
 	if err != nil {
@@ -1351,6 +1650,7 @@ func (service *ReleaseService) ResumeHotfixPropagation(
 		Push:              request.Push,
 		CreatePullRequest: request.CreatePullRequest,
 		Draft:             request.Draft,
+		Body:              request.Body,
 	})
 	if err != nil {
 		return PropagateHotfixResult{}, err
@@ -1499,7 +1799,7 @@ func (service *ReleaseService) prepareSharedLine(
 	}
 	result := SharedLineIntentResult{
 		Intent: SharedLineIntent{
-			Workflow: "create-protected-line.yml",
+			Workflow: "execute-protected-line-request.yml",
 			Kind:     lineKind,
 			Branch:   name,
 			Source:   base,

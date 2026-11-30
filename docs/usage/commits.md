@@ -47,23 +47,47 @@ commit-creation flows derive the ticket key and ticket ID from the current or
 resolved target branch. Direct commits on `main`, `develop`, `release/*`, and
 `support/*` remain forbidden.
 
-In interactive mode, the CLI first shows that fixed context, then presents the
-canonical commit-family list, and finally asks for the one-line description.
-The description must be the non-empty, unpadded text after `: ` and must not
-contain control characters. `commit validate --message` and `--message-file`
-remain full-message validation inputs because hooks validate the exact message
-that Git supplies.
+The active local policy requires signed commits (`policy describe` reports
+`commitSigning: required`). Every commit the CLI creates is verified against
+the configured signing identity immediately after creation; an unsigned or
+unverifiable commit fails closed with `COMMIT_SIGNATURE_REQUIRED`. Prove the
+local signing setup with `doctor` before creating commits; the signing
+configuration itself stays with Git (`commit.gpgsign`, `gpg.format`,
+`user.signingkey`, `gpg.ssh.allowedSignersFile`).
 
-Add a breaking change:
+In interactive mode, the CLI first shows that fixed context, then presents the
+canonical commit-family list with the branch-family expectation preselected,
+and finally asks for the one-line description. The family is always an
+explicit decision: non-interactive calls fail closed without `--type`, and the
+interactive preselection is a proposal the author confirms, never a silent
+derivation. The description must be the non-empty, unpadded text after `: `,
+must not contain control characters, and never carries the metadata envelope
+(family, ticket, breaking marker) in header form at any position. The body is
+mandatory for breaking changes, hotfix-lane commits, release-stabilization
+commits, and the scratch squash transfer. The canonical contracts live in
+[Commit subject contract](../conventions/commits/subject-contract.md) and
+[Commit family selection](../conventions/commits/family-selection.md).
+`commit validate --message-file` remains the full-message
+validation input because hooks validate the exact message that Git supplies.
+
+Add a breaking change. The body file comes from the governed constructor:
 
 ```powershell
+git governance message scaffold --kind commit-body
+# the scaffold reports the absolute path of the pre-filled file; edit it in place
 git governance --yes commit create `
   --type feat `
   --subject "replace export contract" `
+  --body-file "<reported absolute path>" `
   --breaking `
   --breaking-description "Clients must read the new resource envelope." `
   --stage internal/domain/commitmsg/message.go
 ```
+
+The commit body crosses the CLI boundary through a message file: an absolute
+path to an existing plain UTF-8 text file of at most 1 MiB (relative paths are
+rejected); the content is carried verbatim. Message files originate from
+`message scaffold`; hand-created message files are contract violations.
 
 Validate a message file, for example from a hook:
 

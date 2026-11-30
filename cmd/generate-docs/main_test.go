@@ -12,9 +12,11 @@ import (
 	"github.com/spf13/cobra/doc"
 )
 
+// The completion-generating tests run sequentially on purpose: cobra keeps
+// the registered flag-completion functions in a process-global registry and
+// stamps flag annotations across that registry during script generation, so
+// parallel generation over separate command trees races inside cobra.
 func TestGenerateWritesCompletionsAndManpages(t *testing.T) {
-	t.Parallel()
-
 	output := t.TempDir()
 	if err := generate(output); err != nil {
 		t.Fatal(err)
@@ -70,7 +72,7 @@ func TestRunUsesBuildGeneratedDirectoryByDefault(t *testing.T) {
 		return nil
 	}
 
-	if code := run(nil, &bytes.Buffer{}); code != 0 {
+	if code := run(nil, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
 		t.Fatalf("run() exit code = %d", code)
 	}
 	if outputDirectory != ".build/generated" {
@@ -78,9 +80,19 @@ func TestRunUsesBuildGeneratedDirectoryByDefault(t *testing.T) {
 	}
 }
 
-func TestGenerateFilesystemFailurePaths(t *testing.T) {
+func TestRunPrintsTheToolVersion(t *testing.T) {
 	t.Parallel()
 
+	stdout := &bytes.Buffer{}
+	if code := run([]string{"--version"}, stdout, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("run --version exit code = %d", code)
+	}
+	if !strings.Contains(stdout.String(), "generate-docs") {
+		t.Fatalf("run --version output = %q", stdout.String())
+	}
+}
+
+func TestGenerateFilesystemFailurePaths(t *testing.T) {
 	t.Run("output is a file", func(t *testing.T) {
 		output := filepath.Join(t.TempDir(), "not-a-directory")
 		if err := os.WriteFile(output, []byte("file"), 0o600); err != nil {
@@ -109,7 +121,6 @@ func TestGenerateFilesystemFailurePaths(t *testing.T) {
 	} {
 		completion := completion
 		t.Run("completion target "+completion, func(t *testing.T) {
-			t.Parallel()
 			output := t.TempDir()
 			directory := filepath.Join(output, "completions", completion)
 			if err := os.MkdirAll(directory, 0o700); err != nil {
@@ -138,7 +149,7 @@ func TestGenerateReportsManpageFailure(t *testing.T) {
 
 func TestRunAndMainExitContracts(t *testing.T) {
 	output := &bytes.Buffer{}
-	if code := run([]string{"--unknown"}, output); code != 2 {
+	if code := run([]string{"--unknown"}, &bytes.Buffer{}, output); code != 2 {
 		t.Fatalf("run unknown flag code = %d", code)
 	}
 	if output.Len() == 0 {
@@ -153,7 +164,7 @@ func TestRunAndMainExitContracts(t *testing.T) {
 		return errors.New("generation failed")
 	}
 	output.Reset()
-	if code := run(nil, output); code != 1 || !strings.Contains(output.String(), "generation failed") {
+	if code := run(nil, &bytes.Buffer{}, output); code != 1 || !strings.Contains(output.String(), "generation failed") {
 		t.Fatalf("run generation failure = (%d, %q)", code, output.String())
 	}
 

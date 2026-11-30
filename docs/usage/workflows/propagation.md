@@ -21,8 +21,12 @@ git governance --interactive never --output json --yes workflow hotfix propagate
   --push
 ```
 
-Add `--pull-request-provider github --create-pull-request` to publish the
-resulting PR after its branch is pushed.
+Add `--create-pull-request` to publish the resulting PR after its branch is
+pushed; the provider is derived from the selected remote. After a created pull request, the
+local workspace returns to `develop`; see
+[the ticket publication transition](tickets/publish.md). The server-side
+`propagate-manifest --publish` controller never switches its ephemeral
+checkout.
 
 If a cherry-pick pauses for conflicts, resolve and stage it, then resume the
 already-created propagation branch:
@@ -73,6 +77,7 @@ broker-backed workload identity:
 
 ```text
 hotfix-propagation.yml on main
+→ hotfix-delivery environment verifies the immutable source delivery
 → hotfix-propagation environment
 → OIDC and Workload Identity Federation
 → dedicated Hotfix-Propagation-Publisher broker and GitHub App

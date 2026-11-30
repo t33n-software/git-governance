@@ -33,15 +33,24 @@ needed. If no local official branch exists, the command stops with
 branches for the ticket, specify the intended target explicitly:
 
 ```powershell
+git governance message scaffold --kind commit-body
+# the scaffold reports the absolute path of the pre-filled file; edit it in place
 git governance branch merge-scratch `
   --target feature/ABC-123-add-export-button `
   --type feat `
-  --subject "add export button"
+  --subject "add export button" `
+  --body-file "<reported absolute path>"
 ```
 
+The body crosses the CLI boundary through a message file: an absolute path to
+an existing plain UTF-8 text file of at most 1 MiB (relative paths are
+rejected); the content is carried verbatim. Message files originate from
+`message scaffold`; hand-created message files are contract violations.
+
 The standard human flow first displays the fixed target branch, ticket key, and
-ticket ID. It then presents every supported commit family and asks only for the
-description that follows `: ` in the generated header. The key and ticket are
+ticket ID. It then presents every supported commit family and asks for the
+description that follows `: ` in the generated header and for the mandatory
+body that documents the discarded experiment paths. The key and ticket are
 derived from the resolved target and are never selectable in this flow.
 
 Non-interactive automation uses the existing interaction contract rather than a
@@ -50,14 +59,16 @@ separate `--silent` flag:
 ```powershell
 git governance --interactive never --yes branch merge-scratch `
   --type feat `
-  --subject "add export button"
+  --subject "add export button" `
+  --body-file "<reported absolute path>"
 ```
 
 The command switches to the official branch, applies `git merge --squash`, and
 creates the generated Conventional Commit. It never runs `git add .`, pushes,
-or deletes the scratch branch. `--message` remains a compatibility input for
-automation that must provide a complete multiline message; it cannot be mixed
-with `--type` or `--subject`. A squash-merge conflict remains in Git for
-explicit user resolution; the direct command does not hide or automatically
-discard it. Use `workflow ticket publish --resume` after resolving and staging
-a paused scratch transfer.
+or deletes the scratch branch. The body is always mandatory for the squash
+transfer: it is the only place that records the discarded experiment paths.
+Optional `--footer`, `--breaking`, and `--breaking-description` inputs follow
+the same structured contract as `commit create`. A squash-merge conflict
+remains in Git for explicit user resolution; the direct command does not hide
+or automatically discard it. Use `workflow ticket publish --resume` after
+resolving and staging a paused scratch transfer.

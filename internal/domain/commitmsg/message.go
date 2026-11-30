@@ -3,22 +3,31 @@
 package commitmsg
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 const maxSubjectRunes = 200
 
+// ticketScopeShape is the canonical ticket scope grammar shared by the header
+// pattern and the subject envelope invariant, so both surfaces parse the same
+// ticket identity.
+const ticketScopeShape = `[A-Z][A-Z0-9]*-[1-9][0-9]*`
+
 var (
-	headerPattern      = regexp.MustCompile(`^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)\(([A-Z][A-Z0-9]*-[1-9][0-9]*)\)(!)?: ([^\r\n]+)$`)
+	headerPattern      = regexp.MustCompile(`^(` + familyTokenAlternation() + `)\((` + ticketScopeShape + `)\)(!)?: ([^\r\n]+)$`)
 	footerPattern      = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9-]*|BREAKING CHANGE|BREAKING-CHANGE)(: | #)(.+)$`)
 	footerTokenPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
 	shaPattern         = regexp.MustCompile(`(?i)\b[0-9a-f]{7,64}\b`)
+
+	subjectEnvelopeStartPattern = regexp.MustCompile(`(?i)^(?:` + familyTokenAlternation() + `)[(!:]`)
+	subjectEnvelopePattern      = regexp.MustCompile(`(?i)\b(?:` + familyTokenAlternation() + `)\(` + ticketScopeShape + `\)!?:(?:\s|$)`)
 )
 
 // Type classifies a Conventional Commit.
@@ -38,6 +47,10 @@ const (
 	TypeTest     Type = "test"
 )
 
+// types is the canonical commit-family register: help, prompts, errors,
+// completion, and discovery all render from it, never from duplicated
+// literals. Canonical convention:
+// docs/conventions/cli/single-source-of-truth.md.
 var types = []Type{
 	TypeBuild,
 	TypeChore,
@@ -57,6 +70,17 @@ func Types() []Type {
 	result := make([]Type, len(types))
 	copy(result, types)
 	return result
+}
+
+// familyTokenAlternation builds the regex alternation of the canonical commit
+// families from the type registry, so the header grammar and the subject
+// envelope invariant never duplicate the family list as a literal.
+func familyTokenAlternation() string {
+	tokens := make([]string, 0, len(types))
+	for _, kind := range types {
+		tokens = append(tokens, regexp.QuoteMeta(kind.String()))
+	}
+	return strings.Join(tokens, "|")
 }
 
 // ParseType validates a commit type.
@@ -202,6 +226,10 @@ type Message struct {
 func NewMessage(header Header, body string, footers []Footer) (Message, error) {
 	if !header.kind.IsKnown() || header.ticket.IsZero() {
 		return Message{}, invalidHeader("", "commit messages require a valid header")
+	}
+	body, err := normalizeBody(body)
+	if err != nil {
+		return Message{}, err
 	}
 	if err := validateText(body, true); err != nil {
 		return Message{}, err
@@ -464,22 +492,142 @@ func validateSubject(subject string) error {
 			"use a concise subject such as add export button",
 		)
 	}
+	if err := validateSubjectEnvelopeFree(subject); err != nil {
+		return err
+	}
 	return validateText(subject, false)
 }
 
+// validateSubjectEnvelopeFree enforces the canonical subject contract: the
+// header metadata envelope (commit family, ticket scope, breaking marker) is
+// assembly-owned by the CLI and is therefore never legitimate subject content.
+// The invariant has two complementary match arms. R1 rejects a family token at
+// the subject start directly followed by '(', '!', or ':', because after
+// assembly the line reads as a doubled header prefix even without a ticket
+// scope. R2 rejects the full envelope <family>(<KEY>-<NUMBER>)[!]: at any
+// position, so mid-subject placement by humans or agents fails closed as well;
+// requiring the ticket shape keeps legitimate prose such as "document
+// fix(parser) behavior" allowed. The family tokens derive from the canonical
+// type registry and the ticket shape from the header grammar, never from a
+// duplicated literal list. Canonical convention:
+// docs/conventions/commits/subject-contract.md.
+func validateSubjectEnvelopeFree(subject string) error {
+	if subjectEnvelopeStartPattern.MatchString(subject) || subjectEnvelopePattern.MatchString(subject) {
+		return problem.New(problem.Details{
+			Code:        problem.CodeCommitDescriptionInvalid,
+			Category:    problem.CategoryGovernance,
+			Field:       "commit subject",
+			Actual:      subject,
+			Expected:    "a subject without the commit metadata envelope",
+			Rule:        "the type(TICKET)[!]: envelope is assembly-owned and must never appear inside the subject",
+			Example:     "add export button",
+			Remediation: "remove the family, ticket, and breaking marker from the subject; the CLI assembles the envelope from --type and the branch ticket",
+		})
+	}
+	return nil
+}
+
 func validateText(value string, allowNewline bool) error {
-	for _, runeValue := range value {
+	for index, runeValue := range value {
 		if runeValue == '\n' && allowNewline {
 			continue
 		}
 		if unicode.IsControl(runeValue) {
-			return invalidDescription(
-				"commit messages cannot contain control characters",
-				"remove control characters from the commit message",
-			)
+			return invalidControlRune(value, index, runeValue)
 		}
 	}
 	return nil
+}
+
+// normalizeBody applies the message-file line-ending contract to a body that
+// enters the composition path: CRLF line endings are normalized to LF, one
+// trailing line feed is trimmed (a message file conventionally ends with a
+// final newline, and the canonical message artifact ends without a trailing
+// blank line), and a lone carriage return fails closed as corrupt input. The
+// Parse path normalizes the full message before section splitting; this
+// constructor owns the same contract for bodies composed from structured
+// parts, so both validation paths accept exactly the same line-ending set.
+// Canonical convention: docs/conventions/cli/message-file-transport.md.
+func normalizeBody(body string) (string, error) {
+	normalized := strings.ReplaceAll(body, "\r\n", "\n")
+	if strings.ContainsRune(normalized, '\r') {
+		return "", invalidDescription(
+			"commit messages must use LF or CRLF line endings",
+			"replace lone carriage returns with a supported line ending",
+		)
+	}
+	normalized = strings.TrimSuffix(normalized, "\n")
+	return normalized, nil
+}
+
+// invalidControlRune builds the actionable control-character failure: the
+// record names the exact code point with its line and byte offset and
+// carries a sanitized context line, so a consumer can identify an invisible
+// character without guessing. Canonical convention:
+// docs/conventions/cli/error-philosophy.md.
+func invalidControlRune(value string, index int, runeValue rune) error {
+	line := 1 + strings.Count(value[:index], "\n")
+	lineStart := strings.LastIndex(value[:index], "\n") + 1
+	lineEnd := strings.Index(value[index:], "\n")
+	if lineEnd < 0 {
+		lineEnd = len(value)
+	} else {
+		lineEnd += index
+	}
+	context := sanitizeControlText(value[lineStart:lineEnd])
+	return problem.New(problem.Details{
+		Code:        problem.CodeCommitDescriptionInvalid,
+		Category:    problem.CategoryGovernance,
+		Field:       "commit message",
+		Actual:      fmt.Sprintf("U+%04X %s at line %d, byte offset %d", runeValue, controlRuneName(runeValue), line, index),
+		Context:     context,
+		Diagnostic:  fmt.Sprintf("line %d reads: %s", line, context),
+		Expected:    "printable text; LF or CRLF line endings are valid and normalize to LF automatically",
+		Rule:        "commit messages cannot contain control characters",
+		Example:     "feat(ABC-123): add export button",
+		Remediation: "remove or replace the named control character",
+	})
+}
+
+func controlRuneName(runeValue rune) string {
+	switch runeValue {
+	case '\r':
+		return "CARRIAGE RETURN"
+	case '\t':
+		return "CHARACTER TABULATION"
+	case '\v':
+		return "LINE TABULATION"
+	case '\f':
+		return "FORM FEED"
+	case 0:
+		return "NULL"
+	default:
+		return "CONTROL CHARACTER"
+	}
+}
+
+func sanitizeControlText(text string) string {
+	var builder strings.Builder
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			builder.WriteString(fmt.Sprintf("\\u%04X", r))
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	return builder.String()
+}
+
+// typeEnumeration renders the canonical commit-family list from the type
+// registry, so the error contract never carries the value set as a duplicated
+// literal. Canonical convention:
+// docs/conventions/cli/single-source-of-truth.md.
+func typeEnumeration() string {
+	names := make([]string, 0, len(types))
+	for _, kind := range types {
+		names = append(names, kind.String())
+	}
+	return strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
 }
 
 func invalidType(actual string) error {
@@ -488,7 +636,7 @@ func invalidType(actual string) error {
 		Category:    problem.CategoryGovernance,
 		Field:       "commit type",
 		Actual:      actual,
-		Expected:    "build, chore, ci, docs, feat, fix, perf, refactor, revert, style, or test",
+		Expected:    typeEnumeration(),
 		Rule:        "commit types use the product's Conventional Commit profile",
 		Example:     "feat(ABC-123): add export button",
 		Remediation: "select a supported commit type",

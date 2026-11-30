@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 type ticketCoverageGit struct {
@@ -380,6 +380,7 @@ func TestTicketServiceCoveragePublishFailuresAndBranches(t *testing.T) {
 		request := validRequest()
 		request.Push = true
 		request.CreatePullRequest = true
+		request.Body = "Summary: Add the export button.\n\nScope and Non-Goals: The export button only.\n\nCommit Series:\n- feat(ABC-123): add export button\n\nRisk and Rollback: Low; revert the commit.\n\nVerification and Review Focus: Unit tests; review the button wiring."
 		_, err := newTicketServiceWithGit(
 			newTicketCoverageGit(),
 			nil,
@@ -403,7 +404,7 @@ func TestPublishTicketTransfersScratchThroughSharedMerger(t *testing.T) {
 	target := mustBranch("feature/ABC-123-add-export")
 	message := mustScratchCommitMessage(t, "feat(ABC-123): add export")
 	git := newScratchTicketWorkflowGit(source, target)
-	branches := branchapp.NewService(git, &fakeKeyPolicy{})
+	branches := branchapp.NewService(git, &fakeKeyPolicy{}).WithTicketAllocation(newTestAllocation(&fakeAllocationSurfaces{}))
 	sync := branchapp.NewSynchronizer(git, branches, nil)
 	service := NewTicketService(branches, sync, git, nil, nil).
 		WithScratchMerger(branchapp.NewScratchMerger(git, branches))
@@ -439,7 +440,7 @@ func TestPublishTicketPlansScratchTransferDuringDryRun(t *testing.T) {
 	target := mustBranch("feature/ABC-123-add-export")
 	message := mustScratchCommitMessage(t, "feat(ABC-123): add export")
 	git := newScratchTicketWorkflowGit(source, target)
-	branches := branchapp.NewService(git, &fakeKeyPolicy{})
+	branches := branchapp.NewService(git, &fakeKeyPolicy{}).WithTicketAllocation(newTestAllocation(&fakeAllocationSurfaces{}))
 	sync := branchapp.NewSynchronizer(git, branches, nil)
 	service := NewTicketService(branches, sync, git, nil, nil).
 		WithScratchMerger(branchapp.NewScratchMerger(git, branches))
@@ -480,7 +481,7 @@ func TestPublishTicketScratchTransferFailurePaths(t *testing.T) {
 
 	t.Run("requires the composed scratch merger", func(t *testing.T) {
 		git := newScratchTicketWorkflowGit(source, target)
-		branches := branchapp.NewService(git, &fakeKeyPolicy{})
+		branches := branchapp.NewService(git, &fakeKeyPolicy{}).WithTicketAllocation(newTestAllocation(&fakeAllocationSurfaces{}))
 		service := NewTicketService(branches, branchapp.NewSynchronizer(git, branches, nil), git, nil, nil)
 
 		_, err := service.PublishTicket(context.Background(), request())
@@ -489,7 +490,7 @@ func TestPublishTicketScratchTransferFailurePaths(t *testing.T) {
 
 	t.Run("requires a scratch commit message", func(t *testing.T) {
 		git := newScratchTicketWorkflowGit(source, target)
-		branches := branchapp.NewService(git, &fakeKeyPolicy{})
+		branches := branchapp.NewService(git, &fakeKeyPolicy{}).WithTicketAllocation(newTestAllocation(&fakeAllocationSurfaces{}))
 		service := NewTicketService(branches, branchapp.NewSynchronizer(git, branches, nil), git, nil, nil).
 			WithScratchMerger(branchapp.NewScratchMerger(git, branches))
 		missingMessage := request()
@@ -503,7 +504,7 @@ func TestPublishTicketScratchTransferFailurePaths(t *testing.T) {
 		squashErr := errors.New("squash conflict")
 		git := newScratchTicketWorkflowGit(source, target)
 		git.squashErr = squashErr
-		branches := branchapp.NewService(git, &fakeKeyPolicy{})
+		branches := branchapp.NewService(git, &fakeKeyPolicy{}).WithTicketAllocation(newTestAllocation(&fakeAllocationSurfaces{}))
 		service := NewTicketService(branches, branchapp.NewSynchronizer(git, branches, nil), git, nil, nil).
 			WithScratchMerger(branchapp.NewScratchMerger(git, branches))
 
@@ -525,11 +526,23 @@ func TestTicketServiceExplicitPullRequestPublicationContracts(t *testing.T) {
 		assertProblemCode(t, err, problem.CodeInvalidInput)
 	})
 
+	t.Run("requires the mandatory description before provider publication", func(t *testing.T) {
+		request := PublishTicketRequest{
+			Repository:        testRepository(),
+			Branch:            mustBranch("feature/ABC-123-add-export"),
+			Push:              true,
+			CreatePullRequest: true,
+		}
+		_, err := newTicketServiceWithGit(newTicketCoverageGit(), nil, &fakePublisher{}).PublishTicket(context.Background(), request)
+		assertProblemCode(t, err, problem.CodeInvalidInput)
+	})
+
 	t.Run("validates publication dependencies and remote lookup", func(t *testing.T) {
 		request := port.PullRequest{
 			Source: mustBranch("feature/ABC-123-add-export"),
 			Target: mustBranch("develop"),
 			Title:  "ABC-123: add export",
+			Body:   "Summary: Add the export button.",
 		}
 		var nilService *TicketService
 		_, err := nilService.PublishPullRequest(context.Background(), testRepository(), request)
@@ -551,6 +564,7 @@ func TestTicketServiceExplicitPullRequestPublicationContracts(t *testing.T) {
 			Source: mustBranch("feature/ABC-123-add-export"),
 			Target: mustBranch("develop"),
 			Title:  "ABC-123: add export",
+			Body:   "Summary: Add the export button.",
 		}
 		git := &fakeGitRepository{}
 		service := &TicketService{git: git, publisher: &fakePublisher{}}

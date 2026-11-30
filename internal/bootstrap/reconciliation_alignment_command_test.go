@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
 	"github.com/spf13/cobra"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
 )
 
 type reconciliationAlignmentCommandGit struct {
@@ -205,9 +205,10 @@ func TestReleaseAlignReconciliationBaseCommand(t *testing.T) {
 		output, err := executeBootstrapCommand(
 			t,
 			command,
-			"--interactive", "never", "--output", "json", "--yes", "--pull-request-provider", "github",
+			"--interactive", "never", "--output", "json", "--yes",
 			"workflow", "release", "align-reconciliation-base",
 			"--release", "release/1.0.1", "--push", "--create-pull-request",
+			"--body-file", writeMessageFile(t, pullRequestDescriptionFiveSections),
 		)
 		if err != nil || !git.pushed || !strings.Contains(output, `"pushed":"true"`) {
 			t.Fatalf("publication = (%q, %v), pushed=%t", output, err, git.pushed)

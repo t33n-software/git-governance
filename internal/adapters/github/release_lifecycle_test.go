@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 func TestPublisherDispatchSharedLine(t *testing.T) {
@@ -24,7 +24,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		runs := 0
 		server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			switch request.URL.Path {
-			case "/repos/acme/governance/actions/workflows/create-protected-line.yml/dispatches":
+			case "/repos/acme/governance/actions/workflows/execute-protected-line-request.yml/dispatches":
 				if request.Method != http.MethodPost {
 					t.Fatalf("dispatch method = %s", request.Method)
 				}
@@ -40,7 +40,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 					t.Fatal("dispatch did not provide a request ID")
 				}
 				writer.WriteHeader(http.StatusNoContent)
-			case "/repos/acme/governance/actions/workflows/create-protected-line.yml/runs":
+			case "/repos/acme/governance/actions/workflows/execute-protected-line-request.yml/runs":
 				runs++
 				if request.URL.Query().Get("event") != "workflow_dispatch" || request.URL.Query().Get("per_page") != "100" {
 					t.Fatalf("workflow query = %q", request.URL.RawQuery)
@@ -72,7 +72,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		result, err := publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			Repository: port.RepositoryIdentity{Root: "C:/repository", Remote: "origin"},
 			RemoteURL:  "https://" + server.URL[len("https://"):] + "/acme/governance.git",
-			Workflow:   "create-protected-line.yml",
+			Workflow:   "execute-protected-line-request.yml",
 			Ref:        "main",
 			Inputs:     map[string]string{"kind": "release", "version": "2.8.0"},
 			Branch:     release,
@@ -86,14 +86,14 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		var requestID string
 		server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			switch request.URL.Path {
-			case "/repos/acme/governance/actions/workflows/create-protected-line.yml/dispatches":
+			case "/repos/acme/governance/actions/workflows/execute-protected-line-request.yml/dispatches":
 				var payload workflowDispatchRequest
 				if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 					t.Fatal(err)
 				}
 				requestID = payload.Inputs["request_id"]
 				writer.WriteHeader(http.StatusOK)
-			case "/repos/acme/governance/actions/workflows/create-protected-line.yml/runs":
+			case "/repos/acme/governance/actions/workflows/execute-protected-line-request.yml/runs":
 				_ = json.NewEncoder(writer).Encode(workflowRunsResponse{
 					WorkflowRuns: []workflowRunResponse{{
 						Status:       "completed",
@@ -112,7 +112,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
 		result, err := publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://" + server.URL[len("https://"):] + "/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -156,7 +156,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
 		_, err := publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://" + server.URL[len("https://"):] + "/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -181,7 +181,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		t.Cleanup(func() { releaseRequestIDGenerator = original })
 		_, err = publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://github.com/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -195,7 +195,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		publisher = New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
 		_, err = publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://" + server.URL[len("https://"):] + "/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -225,7 +225,7 @@ func TestPublisherDispatchSharedLine(t *testing.T) {
 		publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
 		_, err := publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://" + server.URL[len("https://"):] + "/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -527,8 +527,8 @@ func TestReleaseLifecycleHelpersAndFailures(t *testing.T) {
 		if _, _, err := publisher.lifecycleTarget("https://gitlab.example/acme/governance.git"); err == nil {
 			t.Fatal("mismatched lifecycle host was accepted")
 		}
-		if !validWorkflowFile("release.yml") || validWorkflowFile("") || validWorkflowFile("release.yaml") ||
-			validWorkflowFile("../release.yml") || validWorkflowFile("release.yml\n") {
+		if !validWorkflowFile("publish-release-artifacts.yml") || validWorkflowFile("") || validWorkflowFile("publish-release-artifacts.yaml") ||
+			validWorkflowFile("../publish-release-artifacts.yml") || validWorkflowFile("publish-release-artifacts.yml\n") {
 			t.Fatal("workflow file validation is incorrect")
 		}
 		for _, testCase := range []struct {
@@ -556,7 +556,10 @@ func TestReleaseLifecycleHelpersAndFailures(t *testing.T) {
 		if _, err := newReleaseRequestID(); err == nil {
 			t.Fatal("newReleaseRequestID accepted a failing random reader")
 		}
-		assertProblem(t, lifecycleResponseProblem(http.StatusForbidden, "retry"), problem.CodeExternalCommandFailed)
+		assertProblem(t, lifecycleResponseProblem(&http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader(`{"message":"Forbidden"}`)),
+		}, "retry"), problem.CodeExternalCommandFailed)
 		assertProblem(t, lifecycleConfigurationProblem("field", "expected", "fix"), problem.CodeConfigurationInvalid)
 		assertProblem(t, lifecycleExternalProblem("retry", errors.New("network")), problem.CodeExternalCommandFailed)
 	})
@@ -565,32 +568,45 @@ func TestReleaseLifecycleHelpersAndFailures(t *testing.T) {
 		repository := repositoryRef{host: "github.com", owner: "acme", name: "governance"}
 		release, _ := branch.ParseName("release/2.8.0")
 		testCases := []struct {
-			name string
-			run  func(*Publisher, *url.URL) error
+			name   string
+			status int
+			run    func(*Publisher, *url.URL) error
 		}{
 			{
-				name: "promotion status",
+				name:   "promotion status",
+				status: http.StatusForbidden,
 				run: func(publisher *Publisher, base *url.URL) error {
 					_, err := publisher.mergedPromotion(context.Background(), base, repository, release.String())
 					return err
 				},
 			},
 			{
-				name: "tag status",
+				name:   "tag status",
+				status: http.StatusForbidden,
 				run: func(publisher *Publisher, base *url.URL) error {
 					_, err := publisher.tagCommit(context.Background(), base, repository, "v2.8.0")
 					return err
 				},
 			},
 			{
-				name: "release status",
+				name:   "release status",
+				status: http.StatusForbidden,
 				run: func(publisher *Publisher, base *url.URL) error {
 					_, err := publisher.publishedReleaseURL(context.Background(), base, repository, "v2.8.0")
 					return err
 				},
 			},
 			{
-				name: "compare status",
+				name:   "compare status",
+				status: http.StatusForbidden,
+				run: func(publisher *Publisher, base *url.URL) error {
+					_, err := publisher.hasEffectiveReleaseDelta(context.Background(), base, repository, release.String())
+					return err
+				},
+			},
+			{
+				name:   "compare server error status",
+				status: http.StatusInternalServerError,
 				run: func(publisher *Publisher, base *url.URL) error {
 					_, err := publisher.hasEffectiveReleaseDelta(context.Background(), base, repository, release.String())
 					return err
@@ -600,7 +616,7 @@ func TestReleaseLifecycleHelpersAndFailures(t *testing.T) {
 		for _, testCase := range testCases {
 			t.Run(testCase.name, func(t *testing.T) {
 				server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-					writer.WriteHeader(http.StatusForbidden)
+					writer.WriteHeader(testCase.status)
 				}))
 				defer server.Close()
 				base, _ := url.Parse(server.URL)
@@ -636,6 +652,115 @@ func TestReleaseLifecycleHelpersAndFailures(t *testing.T) {
 	})
 }
 
+func TestHasEffectiveReleaseDeltaClassifiesMissingReleaseLine(t *testing.T) {
+	repository := repositoryRef{host: "github.com", owner: "acme", name: "governance"}
+	release, _ := branch.ParseName("release/2.8.0")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// The strict path check pins the working compare route grammar:
+		// GitHub accepts branch names — including slashed names such as
+		// release/<semver> — in the {basehead} path segment, and %2F-encoded
+		// forms decode to the same route, so a route "repair" that escapes
+		// the slashes must fail here.
+		if request.URL.Path != "/repos/acme/governance/compare/develop...release/2.8.0" {
+			t.Fatalf("unexpected path %q", request.URL.Path)
+		}
+		writer.WriteHeader(http.StatusNotFound)
+		_, _ = writer.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
+
+	_, err := publisher.hasEffectiveReleaseDelta(context.Background(), base, repository, release.String())
+	typed, ok := problem.As(err)
+	if !ok {
+		t.Fatalf("hasEffectiveReleaseDelta returned an untyped error: %v", err)
+	}
+	if typed.Code != problem.CodeConfigurationInvalid {
+		t.Fatalf("missing release line code = %q, want %q", typed.Code, problem.CodeConfigurationInvalid)
+	}
+	if typed.Category != problem.CategoryConfig {
+		t.Fatalf("missing release line category = %q, want %q", typed.Category, problem.CategoryConfig)
+	}
+	if typed.Field != "release line" {
+		t.Fatalf("missing release line field = %q, want %q", typed.Field, "release line")
+	}
+	if typed.Actual != "no release/2.8.0 branch on the remote" {
+		t.Fatalf("missing release line actual = %q, want %q", typed.Actual, "no release/2.8.0 branch on the remote")
+	}
+	if typed.Diagnostic != "Not Found" {
+		t.Fatalf("missing release line diagnostic = %q, want the provider message %q", typed.Diagnostic, "Not Found")
+	}
+	if typed.Expected != "the delivered release line to remain until its reconciliation outcome is recorded" {
+		t.Fatalf("missing release line expected = %q, want %q", typed.Expected, "the delivered release line to remain until its reconciliation outcome is recorded")
+	}
+	if typed.Rule != "release lifecycle automation requires the delivered release line for reconciliation" {
+		t.Fatalf("missing release line rule = %q, want %q", typed.Rule, "release lifecycle automation requires the delivered release line for reconciliation")
+	}
+	if typed.Remediation != "ensure shared-line deletion protection (the organizational ruleset floor) and rerun the backmerge before release-branch cleanup; restore a prematurely removed line through the governed recovery path before recording the reconciliation outcome" {
+		t.Fatalf("missing release line remediation = %q, want the lifecycle-ordered remediation", typed.Remediation)
+	}
+}
+
+func TestLifecycleErrorDiagnostic(t *testing.T) {
+	t.Run("returns no diagnostic for a missing response or body", func(t *testing.T) {
+		if got := lifecycleErrorDiagnostic(nil); got != "" {
+			t.Fatalf("lifecycleErrorDiagnostic(nil) = %q", got)
+		}
+		if got := lifecycleErrorDiagnostic(&http.Response{StatusCode: http.StatusBadGateway}); got != "" {
+			t.Fatalf("lifecycleErrorDiagnostic(no body) = %q", got)
+		}
+	})
+
+	t.Run("returns no diagnostic for an unreadable or empty body", func(t *testing.T) {
+		if got := lifecycleErrorDiagnostic(&http.Response{Body: io.NopCloser(errReader{})}); got != "" {
+			t.Fatalf("lifecycleErrorDiagnostic(read error) = %q", got)
+		}
+		if got := lifecycleErrorDiagnostic(&http.Response{Body: io.NopCloser(strings.NewReader("  \n"))}); got != "" {
+			t.Fatalf("lifecycleErrorDiagnostic(empty) = %q", got)
+		}
+	})
+
+	t.Run("surfaces the provider message and validation entries", func(t *testing.T) {
+		response := &http.Response{Body: io.NopCloser(strings.NewReader(
+			`{"message":"Validation Failed","errors":[{"message":"ref is invalid"},{"message":""},{"resource":"deployment"}]}`,
+		))}
+		if got := lifecycleErrorDiagnostic(response); got != "Validation Failed; ref is invalid" {
+			t.Fatalf("lifecycleErrorDiagnostic() = %q", got)
+		}
+	})
+
+	t.Run("returns no diagnostic for a valid envelope without a message", func(t *testing.T) {
+		response := &http.Response{Body: io.NopCloser(strings.NewReader(`{"documentation_url":"https://example.invalid"}`))}
+		if got := lifecycleErrorDiagnostic(response); got != "" {
+			t.Fatalf("lifecycleErrorDiagnostic(no message) = %q", got)
+		}
+	})
+
+	t.Run("surfaces a non-JSON body verbatim and without redaction", func(t *testing.T) {
+		// No redaction occurs by construction: the request is secret-free and the
+		// credential is header-isolated, so the provider diagnostic cannot carry
+		// secrets. The helper surfaces the provider text unchanged.
+		response := &http.Response{Body: io.NopCloser(strings.NewReader("token=ghp_secret is surfaced unchanged"))}
+		if got := lifecycleErrorDiagnostic(response); got != "token=ghp_secret is surfaced unchanged" {
+			t.Fatalf("lifecycleErrorDiagnostic(non-JSON) = %q", got)
+		}
+	})
+
+	t.Run("bounds the diagnostic length and marks truncation", func(t *testing.T) {
+		large := strings.Repeat("a", lifecycleDiagnosticMaxBytes+100)
+		response := &http.Response{Body: io.NopCloser(strings.NewReader(large))}
+		got := lifecycleErrorDiagnostic(response)
+		if len(got) <= lifecycleDiagnosticMaxBytes || !strings.HasSuffix(got, "…[truncated]") {
+			t.Fatalf("lifecycleErrorDiagnostic(large) length = %d", len(got))
+		}
+	})
+
+	t.Run("the problem tolerates a missing response", func(t *testing.T) {
+		assertProblem(t, lifecycleResponseProblem(nil, "persist the record"), problem.CodeExternalCommandFailed)
+	})
+}
+
 func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 	release, _ := branch.ParseName("release/2.8.0")
 	repository := repositoryRef{host: "github.com", owner: "acme", name: "governance"}
@@ -650,7 +775,7 @@ func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 			t.Fatal("invalid lifecycle API URL was accepted")
 		}
 		_, err := publisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
-			Workflow: "create-protected-line.yml",
+			Workflow: "execute-protected-line-request.yml",
 			Ref:      "main",
 			Branch:   release,
 		})
@@ -666,7 +791,7 @@ func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 		})
 		_, err := transportPublisher.DispatchSharedLine(context.Background(), port.SharedLineDispatchRequest{
 			RemoteURL: "https://github.com/acme/governance.git",
-			Workflow:  "create-protected-line.yml",
+			Workflow:  "execute-protected-line-request.yml",
 			Ref:       "main",
 			Branch:    release,
 		})
@@ -695,7 +820,7 @@ func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 				defer server.Close()
 				base, _ := url.Parse(server.URL)
 				publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
-				_, err := publisher.waitForWorkflowRun(context.Background(), base, repository, "create-protected-line.yml", "request")
+				_, err := publisher.waitForWorkflowRun(context.Background(), base, repository, "execute-protected-line-request.yml", "request")
 				assertProblem(t, err, problem.CodeExternalCommandFailed)
 			})
 		}
@@ -711,7 +836,7 @@ func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 			})},
 		})
 		statusBase, _ := url.Parse(defaultAPIBaseURL)
-		_, err = statusPublisher.waitForWorkflowRun(context.Background(), statusBase, repository, "create-protected-line.yml", "request")
+		_, err = statusPublisher.waitForWorkflowRun(context.Background(), statusBase, repository, "execute-protected-line-request.yml", "request")
 		assertProblem(t, err, problem.CodeExternalCommandFailed)
 
 		cancelContext, cancel := context.WithCancel(context.Background())
@@ -728,7 +853,7 @@ func TestReleaseLifecycleTransportAndResponseFailurePaths(t *testing.T) {
 				}, nil
 			}), Timeout: time.Millisecond},
 		})
-		_, err = cancelPublisher.waitForWorkflowRun(cancelContext, statusBase, repository, "create-protected-line.yml", "request")
+		_, err = cancelPublisher.waitForWorkflowRun(cancelContext, statusBase, repository, "execute-protected-line-request.yml", "request")
 		assertProblem(t, err, problem.CodeExternalCommandFailed)
 	})
 
@@ -958,7 +1083,7 @@ func TestReleaseLifecycleVerificationFailurePropagation(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			switch request.URL.Path {
-			case "/repos/acme/governance/actions/workflows/create-protected-line.yml/runs":
+			case "/repos/acme/governance/actions/workflows/execute-protected-line-request.yml/runs":
 				_ = json.NewEncoder(writer).Encode(workflowRunsResponse{
 					WorkflowRuns: []workflowRunResponse{{DisplayTitle: "unrelated", Status: "completed", Conclusion: "success"}},
 				})
@@ -976,7 +1101,7 @@ func TestReleaseLifecycleVerificationFailurePropagation(t *testing.T) {
 		defer server.Close()
 		base, _ := url.Parse(server.URL)
 		publisher := New(Options{Resolver: testCredentialResolver(), APIBaseURL: server.URL, HTTPClient: server.Client()})
-		if _, err := publisher.waitForWorkflowRun(ctx, base, repositoryRef{host: "github.com", owner: "acme", name: "governance"}, "create-protected-line.yml", "request"); err == nil {
+		if _, err := publisher.waitForWorkflowRun(ctx, base, repositoryRef{host: "github.com", owner: "acme", name: "governance"}, "execute-protected-line-request.yml", "request"); err == nil {
 			t.Fatal("unmatched cancelled workflow was accepted")
 		}
 		if _, err := publisher.tagCommit(context.Background(), base, repositoryRef{host: "github.com", owner: "acme", name: "governance"}, "v2.8.0"); err == nil {

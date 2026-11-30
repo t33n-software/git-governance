@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 var hotfixDeliveryWorkflowWaitLimit = 15 * time.Minute
@@ -210,13 +210,13 @@ func (publisher *Publisher) mergedMainHotfix(
 			"state":    {"closed"},
 		}
 		endpoint := repositoryEndpoint(apiBase, repository, "pulls", query)
-		response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+		response, err := publisher.request(ctx, repository, port.CapabilityPullRequests, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return hotfixPullRequestResponse{}, err
 		}
 		if response.StatusCode != http.StatusOK {
 			_ = response.Body.Close()
-			return hotfixPullRequestResponse{}, lifecycleResponseProblem(response.StatusCode, "inspect the main hotfix pull request")
+			return hotfixPullRequestResponse{}, lifecycleResponseProblem(response, "inspect the main hotfix pull request")
 		}
 		var pullRequests []hotfixPullRequestResponse
 		decodeErr := decodeResponse(response.Body, &pullRequests)
@@ -294,6 +294,7 @@ func (publisher *Publisher) mainHotfixMergeCommit(
 	response, err := publisher.request(
 		ctx,
 		repository,
+		port.CapabilityPullRequests,
 		http.MethodPost,
 		hotfixGraphQLEndpoint(apiBase),
 		bytes.NewReader(body),
@@ -303,7 +304,7 @@ func (publisher *Publisher) mainHotfixMergeCommit(
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
-		return "", lifecycleResponseProblem(response.StatusCode, "resolve the main hotfix merge commit")
+		return "", lifecycleResponseProblem(response, "resolve the main hotfix merge commit")
 	}
 	var graphQLResponse graphQLHotfixResponse
 	decodeErr := decodeResponse(response.Body, &graphQLResponse)
@@ -360,13 +361,13 @@ func (publisher *Publisher) verifyHotfixManifest(
 				"per_page": {strconv.Itoa(releasePromotionPageSize)},
 			},
 		)
-		response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+		response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return err
 		}
 		if response.StatusCode != http.StatusOK {
 			_ = response.Body.Close()
-			return lifecycleResponseProblem(response.StatusCode, "inspect the main hotfix commit manifest")
+			return lifecycleResponseProblem(response, "inspect the main hotfix commit manifest")
 		}
 		var commits []pullRequestCommitResponse
 		decodeErr := decodeResponse(response.Body, &commits)
@@ -400,7 +401,7 @@ func (publisher *Publisher) tagExists(
 	tag string,
 ) (bool, error) {
 	endpoint := repositoryEndpoint(apiBase, repository, "git/ref/tags/"+tag, nil)
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false, err
 	}
@@ -411,7 +412,7 @@ func (publisher *Publisher) tagExists(
 	case http.StatusNotFound:
 		return false, nil
 	default:
-		return false, lifecycleResponseProblem(response.StatusCode, "inspect the proposed immutable hotfix patch tag")
+		return false, lifecycleResponseProblem(response, "inspect the proposed immutable hotfix patch tag")
 	}
 }
 
@@ -422,13 +423,13 @@ func (publisher *Publisher) publishedHotfixReleaseURL(
 	tag string,
 ) (string, error) {
 	endpoint := repositoryEndpoint(apiBase, repository, "releases/tags/"+tag, nil)
-	response, err := publisher.request(ctx, repository, http.MethodGet, endpoint, nil)
+	response, err := publisher.request(ctx, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "", lifecycleResponseProblem(response.StatusCode, "inspect the published main hotfix release")
+		return "", lifecycleResponseProblem(response, "inspect the published main hotfix release")
 	}
 	var release struct {
 		HTMLURL string                 `json:"html_url"`
@@ -480,11 +481,11 @@ func (publisher *Publisher) waitForHotfixArtifactWorkflow(
 	defer cancel()
 
 	for {
-		endpoint := workflowEndpoint(apiBase, repository, "release.yml", "/runs", url.Values{
+		endpoint := workflowEndpoint(apiBase, repository, "publish-release-artifacts.yml", "/runs", url.Values{
 			"event":    {"workflow_dispatch"},
 			"per_page": {"100"},
 		})
-		response, err := publisher.request(waitContext, repository, http.MethodGet, endpoint, nil)
+		response, err := publisher.request(waitContext, repository, port.CapabilityDeployments, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return "", err
 		}
@@ -496,7 +497,7 @@ func (publisher *Publisher) waitForHotfixArtifactWorkflow(
 			return "", decodeErr
 		}
 		if status != http.StatusOK {
-			return "", lifecycleResponseProblem(status, "inspect the main hotfix artifact workflow")
+			return "", lifecycleResponseProblem(response, "inspect the main hotfix artifact workflow")
 		}
 		for _, run := range runs.WorkflowRuns {
 			if run.DisplayTitle != "Release "+tag {

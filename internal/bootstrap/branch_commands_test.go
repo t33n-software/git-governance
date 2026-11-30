@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	branchapp "github.com/CyberT33N/git-governance/internal/application/branch"
-	"github.com/CyberT33N/git-governance/internal/application/port"
-	"github.com/CyberT33N/git-governance/internal/domain/branch"
-	"github.com/CyberT33N/git-governance/internal/domain/commitmsg"
-	"github.com/CyberT33N/git-governance/internal/domain/problem"
-	"github.com/CyberT33N/git-governance/internal/domain/ticket"
 	"github.com/spf13/cobra"
+	branchapp "github.com/t33n-software/git-governance/internal/application/branch"
+	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
+	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
 
 func TestBranchCommandTreeAndListReportContracts(t *testing.T) {
@@ -30,7 +30,7 @@ func TestBranchCommandTreeAndListReportContracts(t *testing.T) {
 	for _, child := range command.Commands() {
 		children[child.Name()] = true
 	}
-	for _, expected := range []string{"list", "validate", "create", "merge-scratch", "sync-base"} {
+	for _, expected := range []string{"list", "validate", "create", "merge-scratch", "sync-base", "refresh-shared-lines"} {
 		if !children[expected] {
 			t.Fatalf("branch command children = %#v, missing %q", children, expected)
 		}
@@ -181,7 +181,7 @@ func TestBranchValidateCommandContracts(t *testing.T) {
 
 func TestBranchCreateCommandContracts(t *testing.T) {
 	t.Run("parses root and creation flags then creates a regular branch", func(t *testing.T) {
-		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git := newBranchCommandGit(t, "develop")
 		command := NewWithRuntime(BuildInfo{Version: "test"}, commandRuntime(git))
 
 		output, err := executeBootstrapCommand(
@@ -223,7 +223,7 @@ func TestBranchCreateCommandContracts(t *testing.T) {
 	})
 
 	t.Run("shows the completed remote refresh in the interactive summary", func(t *testing.T) {
-		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git := newBranchCommandGit(t, "develop")
 		application := newBranchCommandApplication(git, nil, &commandHelperPrompt{}, "human")
 		application.options.yes = true
 
@@ -334,7 +334,7 @@ func TestBranchCreateCommandContracts(t *testing.T) {
 
 	t.Run("preserves report writer failures after a successful creation", func(t *testing.T) {
 		writeErr := errors.New("output unavailable")
-		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git := newBranchCommandGit(t, "develop")
 		application := newBranchCommandApplication(git, nil, nil, "human")
 		application.options.yes = true
 		command := newBranchCreateCommand(application)
@@ -531,7 +531,7 @@ func TestBranchSyncBaseCommandContracts(t *testing.T) {
 			context.Background(),
 			"--branch", "fix/ABC-123-other-work",
 			"--strategy", "merge",
-			"--merge-message", "fix(ABC-123): synchronize develop",
+			"--merge-type", "fix", "--merge-subject", "synchronize develop",
 		)
 		assertProblemCode(t, err, problem.CodeInvalidInput)
 		if git.fetchCalls != 0 || len(git.mergedBranches) != 0 {
@@ -579,7 +579,7 @@ func TestBranchSyncBaseCommandContracts(t *testing.T) {
 			"--branch", "feature/ABC-123-add-export",
 			"--base", "origin/develop",
 			"--strategy", "merge",
-			"--merge-message", "chore(ABC-123): merge origin/develop",
+			"--merge-type", "chore", "--merge-subject", "merge origin/develop",
 		)
 		if err != nil {
 			t.Fatalf("merge sync error = %v", err)
@@ -682,9 +682,9 @@ func TestBranchSyncBaseCommandContracts(t *testing.T) {
 			wantCode:  problem.CodeBranchBaseInvalid,
 		},
 		{
-			name:      "rejects malformed merge messages before confirmation",
-			arguments: []string{"--branch", "feature/ABC-123-add-export", "--strategy", "merge", "--merge-message", "not a commit message"},
-			wantCode:  problem.CodeCommitHeaderInvalid,
+			name:      "rejects invalid merge commit inputs before confirmation",
+			arguments: []string{"--branch", "feature/ABC-123-add-export", "--strategy", "merge", "--merge-type", "chore", "--merge-subject", " padded"},
+			wantCode:  problem.CodeCommitDescriptionInvalid,
 		},
 		{
 			name:      "preserves synchronization service failures",
@@ -741,13 +741,203 @@ func TestBranchSyncBaseCommandContracts(t *testing.T) {
 	})
 }
 
+func TestBranchSyncBaseResumeContracts(t *testing.T) {
+	t.Run("continues a resolved rebase and reports JSON", func(t *testing.T) {
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git.active = true
+		git.activeOperation = "rebase"
+		git.missingBaseCommits = true
+		quality := &branchCommandQuality{
+			result: port.QualityResult{
+				Status: port.QualityPassed,
+				Detail: "all branch gates passed",
+			},
+		}
+		application := newBranchCommandApplication(git, quality, nil, "json")
+		application.options.yes = true
+
+		stdout, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		if err != nil {
+			t.Fatalf("resume error = %v", err)
+		}
+		if git.active {
+			t.Fatal("resolved rebase left the operation active")
+		}
+		fields := utilityJSONFields(t, assertSingleUtilityJSONResult(t, stdout, "branch.sync-base"))
+		if fields["branch"] != "feature/ABC-123-add-export" ||
+			fields["base"] != "origin/develop" ||
+			fields["publication"] != string(branch.PublicationUnpublished) ||
+			fields["mutated"] != "true" ||
+			fields["recommendedAction"] != "rebased" ||
+			fields["qualityStatus"] != string(port.QualityPassed) {
+			t.Fatalf("resume fields = %#v", fields)
+		}
+		if quality.calls != 1 {
+			t.Fatalf("quality calls = %d, want 1", quality.calls)
+		}
+	})
+
+	t.Run("continues a resolved merge with target provenance", func(t *testing.T) {
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git.publication = branch.PublicationPublished
+		git.active = true
+		git.activeOperation = "merge"
+		git.mergeTargetMatches = true
+		git.missingBaseCommits = true
+		application := newBranchCommandApplication(git, nil, nil, "json")
+		application.options.yes = true
+
+		stdout, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		if err != nil {
+			t.Fatalf("merge resume error = %v", err)
+		}
+		if git.continueMergeCalls != 1 {
+			t.Fatalf("continue merge calls = %d, want 1", git.continueMergeCalls)
+		}
+		fields := utilityJSONFields(t, assertSingleUtilityJSONResult(t, stdout, "branch.sync-base"))
+		if fields["mutated"] != "true" ||
+			fields["recommendedAction"] != "merged" ||
+			fields["publication"] != string(branch.PublicationPublished) {
+			t.Fatalf("merge resume fields = %#v", fields)
+		}
+	})
+
+	t.Run("verifies an externally completed synchronization", func(t *testing.T) {
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		application := newBranchCommandApplication(git, nil, nil, "json")
+		application.options.yes = true
+
+		stdout, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		if err != nil {
+			t.Fatalf("external resume error = %v", err)
+		}
+		fields := utilityJSONFields(t, assertSingleUtilityJSONResult(t, stdout, "branch.sync-base"))
+		if fields["mutated"] != "true" || fields["recommendedAction"] != "rebased" {
+			t.Fatalf("external resume fields = %#v", fields)
+		}
+	})
+
+	t.Run("rejects resume with dry-run, a strategy, or merge inputs", func(t *testing.T) {
+		for _, testCase := range []struct {
+			name      string
+			arguments []string
+			dryRun    bool
+		}{
+			{name: "dry-run", arguments: []string{"--resume"}, dryRun: true},
+			{name: "strategy", arguments: []string{"--resume", "--strategy", "rebase"}},
+			{name: "merge body", arguments: []string{"--resume", "--merge-body-file", writeMessageFile(t, "merge origin/develop")}},
+			{name: "merge type", arguments: []string{"--resume", "--merge-type", "chore"}},
+			{name: "merge subject", arguments: []string{"--resume", "--merge-subject", "merge origin/develop"}},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+				git.active = true
+				git.activeOperation = "rebase"
+				application := newBranchCommandApplication(git, nil, nil, "human")
+				application.options.yes = true
+				application.options.dryRun = testCase.dryRun
+
+				_, _, err := executeBranchCommand(
+					t,
+					newBranchSyncBaseCommand(application),
+					context.Background(),
+					testCase.arguments...,
+				)
+				assertProblemCode(t, err, problem.CodeInvalidInput)
+				if !git.active {
+					t.Fatalf("rejected resume mutated the paused operation: %v", testCase.arguments)
+				}
+			})
+		}
+	})
+
+	t.Run("honors a declined resume confirmation", func(t *testing.T) {
+		prompt := &commandHelperPrompt{
+			confirms: []commandHelperConfirmReply{{value: false}},
+		}
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git.active = true
+		git.activeOperation = "rebase"
+		application := newBranchCommandApplication(git, nil, prompt, "human")
+
+		_, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		assertProblemCode(t, err, problem.CodeOperationCancelled)
+		if len(prompt.confirmRequests) != 1 ||
+			prompt.confirmRequests[0].Label != "Resume branch base synchronization" ||
+			!strings.Contains(prompt.confirmRequests[0].Description, "rebase or merge") {
+			t.Fatalf("resume confirmation request = %#v", prompt.confirmRequests)
+		}
+		if !git.active {
+			t.Fatal("declined resume continued the paused rebase")
+		}
+	})
+
+	t.Run("propagates a still conflicted rebase as a governed conflict problem", func(t *testing.T) {
+		continueErr := errors.New("unresolved conflicts")
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git.active = true
+		git.activeOperation = "rebase"
+		git.continueRebaseErr = continueErr
+		application := newBranchCommandApplication(git, nil, nil, "human")
+		application.options.yes = true
+
+		_, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		assertProblemCode(t, err, problem.CodeRebaseConflict)
+		if !errors.Is(err, continueErr) {
+			t.Fatalf("resume conflict error = %v, want %v", err, continueErr)
+		}
+	})
+
+	t.Run("rejects a paused rebase on a published branch", func(t *testing.T) {
+		git := newBranchCommandGit(t, "feature/ABC-123-add-export")
+		git.publication = branch.PublicationPublished
+		git.active = true
+		git.activeOperation = "rebase"
+		application := newBranchCommandApplication(git, nil, nil, "human")
+		application.options.yes = true
+
+		_, _, err := executeBranchCommand(
+			t,
+			newBranchSyncBaseCommand(application),
+			context.Background(),
+			"--resume",
+		)
+		assertProblemCode(t, err, problem.CodeRebaseAfterPublishForbidden)
+	})
+}
+
 func TestScratchMergeCommandFailureContracts(t *testing.T) {
 	const source = "scratch/ABC-123-export-exploration"
 	target, err := branch.ParseName("feature/ABC-123-add-export")
 	if err != nil {
 		t.Fatal(err)
 	}
-	message := "feat(ABC-123): add export"
+	body := "## Motivation\n\nDocuments the discarded experiment paths."
 	newGit := func() *branchCommandGit {
 		git := newBranchCommandGit(t, source)
 		git.officialBranches = []branch.BranchName{target}
@@ -800,7 +990,7 @@ func TestScratchMergeCommandFailureContracts(t *testing.T) {
 			t,
 			newScratchMergeCommand(newBranchCommandApplication(git, nil, nil, "human")),
 			context.Background(),
-			"--message", message,
+			"--type", "feat", "--subject", "add export", "--body-file", writeMessageFile(t, body),
 		)
 		assertProblemCode(t, err, problem.CodeScratchSourceBranchMissing)
 
@@ -809,9 +999,9 @@ func TestScratchMergeCommandFailureContracts(t *testing.T) {
 			t,
 			newScratchMergeCommand(newBranchCommandApplication(git, nil, nil, "human")),
 			context.Background(),
-			"--message", "not a Conventional Commit",
+			"--type", "feat", "--subject", "feat(ABC-123): add export", "--body-file", writeMessageFile(t, body),
 		)
-		assertProblemCode(t, err, problem.CodeCommitHeaderInvalid)
+		assertProblemCode(t, err, problem.CodeCommitDescriptionInvalid)
 	})
 
 	t.Run("propagates squash merge failures after confirmation", func(t *testing.T) {
@@ -824,7 +1014,7 @@ func TestScratchMergeCommandFailureContracts(t *testing.T) {
 			t,
 			newScratchMergeCommand(application),
 			context.Background(),
-			"--message", message,
+			"--type", "feat", "--subject", "add export", "--body-file", writeMessageFile(t, body),
 		)
 		if !errors.Is(err, squashErr) {
 			t.Fatalf("squash merge error = %v, want %v", err, squashErr)
@@ -839,6 +1029,7 @@ func TestScratchMergeCommandContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := "feat(ABC-123): add export"
+	body := "## Motivation\n\nDocuments the discarded experiment paths."
 
 	t.Run("squashes the current scratch branch in noninteractive automation", func(t *testing.T) {
 		git := newBranchCommandGit(t, source)
@@ -855,7 +1046,7 @@ func TestScratchMergeCommandContracts(t *testing.T) {
 			newScratchMergeCommand(application),
 			context.Background(),
 			"--target", target.String(),
-			"--message", message,
+			"--type", "feat", "--subject", "add export", "--body-file", writeMessageFile(t, body),
 		)
 		if err != nil {
 			t.Fatalf("scratch merge error = %v", err)
@@ -874,7 +1065,7 @@ func TestScratchMergeCommandContracts(t *testing.T) {
 		}
 		if len(git.switchedBranches) != 1 || git.switchedBranches[0] != target ||
 			len(git.squashedBranches) != 1 || git.squashedBranches[0].String() != source ||
-			len(git.committedMessages) != 1 || git.committedMessages[0].String() != message {
+			len(git.committedMessages) != 1 || git.committedMessages[0].String() != message+"\n\n"+body {
 			t.Fatalf(
 				"scratch merge calls = switched:%#v squashed:%#v committed:%#v",
 				git.switchedBranches,
@@ -900,7 +1091,7 @@ func TestScratchMergeCommandContracts(t *testing.T) {
 			t,
 			newScratchMergeCommand(application),
 			context.Background(),
-			"--message", message,
+			"--type", "feat", "--subject", "add export", "--body-file", writeMessageFile(t, body),
 		)
 		assertProblemCode(t, err, problem.CodeOperationCancelled)
 		if len(prompt.confirmRequests) != 1 ||
@@ -1077,6 +1268,10 @@ type branchCommandGit struct {
 	rebaseErr             error
 	continueRebaseErr     error
 	continueRebaseErrors  []error
+	continueMergeErr      error
+	continueMergeCalls    int
+	mergeTargetMatches    bool
+	mergeTargetMatchesErr error
 	activeOperationErr    error
 	unmergedConflictsErr  error
 	mergeErr              error
@@ -1109,6 +1304,15 @@ type branchCommandGit struct {
 	switchedBranches  []branch.BranchName
 	squashedBranches  []branch.BranchName
 	committedMessages []commitmsg.Message
+
+	localBranchList    []branch.BranchName
+	localBranchListErr error
+	ffOutcome          port.FastForwardOutcome
+	ffErr              error
+	ffCalls            []string
+	ffReferenceOutcome port.FastForwardOutcome
+	ffReferenceErr     error
+	ffReferenceCalls   []string
 }
 
 func newBranchCommandGit(t *testing.T, current string) *branchCommandGit {
@@ -1294,6 +1498,24 @@ func (git *branchCommandGit) ContinueRebase(context.Context, port.RepositoryIden
 	return nil
 }
 
+func (git *branchCommandGit) ContinueMerge(context.Context, port.RepositoryIdentity) error {
+	git.continueMergeCalls++
+	if git.continueMergeErr != nil {
+		return git.continueMergeErr
+	}
+	git.active = false
+	git.activeOperation = ""
+	git.missingBaseCommits = false
+	return nil
+}
+
+func (git *branchCommandGit) ActiveMergeTargetMatches(context.Context, port.RepositoryIdentity, branch.TargetBase) (bool, error) {
+	if git.mergeTargetMatchesErr != nil {
+		return false, git.mergeTargetMatchesErr
+	}
+	return git.mergeTargetMatches, nil
+}
+
 func (git *branchCommandGit) Merge(
 	ctx context.Context,
 	repository port.RepositoryIdentity,
@@ -1357,6 +1579,42 @@ func (git *branchCommandGit) Push(
 	}
 	git.pushes = append(git.pushes, name)
 	return nil
+}
+
+func (git *branchCommandGit) LocalBranches(context.Context, port.RepositoryIdentity) ([]branch.BranchName, error) {
+	if git.localBranchListErr != nil {
+		return nil, git.localBranchListErr
+	}
+	if git.localBranchList != nil {
+		return append([]branch.BranchName(nil), git.localBranchList...), nil
+	}
+	return []branch.BranchName{git.current}, nil
+}
+
+func (*branchCommandGit) WorktreeList(context.Context, port.RepositoryIdentity) ([]port.WorktreeEntry, error) {
+	return nil, nil
+}
+
+func (git *branchCommandGit) FastForwardBranch(_ context.Context, _ port.RepositoryIdentity, name branch.BranchName, _ branch.TargetBase) (port.FastForwardOutcome, error) {
+	git.ffCalls = append(git.ffCalls, name.String())
+	if git.ffErr != nil {
+		return "", git.ffErr
+	}
+	if git.ffOutcome != "" {
+		return git.ffOutcome, nil
+	}
+	return port.FastForwardUpdated, nil
+}
+
+func (git *branchCommandGit) FastForwardBranchReference(_ context.Context, _ port.RepositoryIdentity, name branch.BranchName, _ branch.TargetBase) (port.FastForwardOutcome, error) {
+	git.ffReferenceCalls = append(git.ffReferenceCalls, name.String())
+	if git.ffReferenceErr != nil {
+		return "", git.ffReferenceErr
+	}
+	if git.ffReferenceOutcome != "" {
+		return git.ffReferenceOutcome, nil
+	}
+	return port.FastForwardUpdated, nil
 }
 
 var _ port.GitRepository = (*branchCommandGit)(nil)
