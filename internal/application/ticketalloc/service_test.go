@@ -906,6 +906,66 @@ func TestInventoryClassifiesUnboundSessionClassAsNamedAbsent(t *testing.T) {
 	}
 }
 
+// TestInventoryMeasuresSurfacesDirectlyForNonSessionaryCarrier proves the
+// carrier-class branch of TAL-R005: an ephemeral controller carrier binds no
+// GitHub App user session, so there is no class fact to measure and both
+// platform surfaces are scanned directly through their repository ports. A
+// holder found that way occupies its number, and a genuine read failure below
+// the direct measurement still fails the inventory closed.
+func TestInventoryMeasuresSurfacesDirectlyForNonSessionaryCarrier(t *testing.T) {
+	t.Parallel()
+
+	inapplicable := func() error {
+		return problem.Wrap(problem.Details{
+			Code:        problem.CodeConfigurationUnavailable,
+			Category:    problem.CategoryConfig,
+			Field:       "GitHub App permission classification",
+			Expected:    "a GitHub App user session to read its own app installations",
+			Rule:        "the provider app permission discovery measures the serving session of one governed capability",
+			Remediation: "the allocation inventory measures the governed surfaces directly through their repository ports",
+		}, port.ErrAppPermissionProbeInapplicable)
+	}
+
+	surfaces := &fakeSurfaces{
+		permissionsErr: inapplicable(),
+		pullRequests: []port.PullRequestSummary{
+			{Number: "1", Title: "ABC-1: first", Author: "CyberT33N", CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		},
+		requestRecords: []port.ProtectedLineRequestRecord{requestRecord("ABC-35")},
+	}
+	allocation, err := fullService(surfaces).Inventory(context.Background(), testRepository(), mustKey("ABC"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]SurfaceStatus{}
+	for _, status := range allocation.Surfaces {
+		states[status.Surface] = status
+	}
+	if states[SurfacePullRequestTitles].State != SurfaceScanned || states[SurfaceProtectedLineRequests].State != SurfaceScanned {
+		t.Fatalf("a non-sessionary carrier must scan both platform surfaces directly: %#v", allocation.Surfaces)
+	}
+	if len(allocation.Holders["35"]) != 1 || len(allocation.Holders["1"]) != 1 {
+		t.Fatalf("the direct measurement must carry both holders: %#v", allocation.Holders)
+	}
+	if surfaces.permissionInspections != 2 {
+		t.Fatalf("permission inspections = %d; want one carrier-class attempt per wired surface", surfaces.permissionInspections)
+	}
+
+	// A genuine read failure of a directly measured surface fails closed.
+	reading := &fakeSurfaces{
+		permissionsErr:    inapplicable(),
+		requestRecordsErr: errors.New("deployment inventory unavailable"),
+	}
+	if _, err := fullService(reading).Inventory(context.Background(), testRepository(), mustKey("ABC")); err == nil {
+		t.Fatal("a genuine read failure under direct measurement was swallowed")
+	}
+
+	// The intake gate blocks the number held by a directly measured request
+	// record: the direct scan is a full scan, never a degraded free verdict.
+	err = fullService(surfaces).ValidateFree(context.Background(), testRepository(), mustID("ABC-35"))
+	assertProblemCode(t, err, problem.CodeTicketNumberAlreadyAllocated)
+}
+
 // TestInventoryProviderNoneSkipsPermissionDiscovery proves the provider-less
 // path never measures the app registration: the named provider-less absence
 // needs no capability evidence.

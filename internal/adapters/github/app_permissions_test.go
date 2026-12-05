@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -54,6 +55,33 @@ func TestInspectAppPermissions(t *testing.T) {
 		}
 		if len(paths) != 2 {
 			t.Fatalf("discovery paths = %v", paths)
+		}
+	})
+
+	t.Run("an ephemeral carrier names the inapplicable verdict before any request", func(t *testing.T) {
+		t.Parallel()
+		var paths []string
+		server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			paths = append(paths, request.URL.Path)
+			_, _ = writer.Write([]byte(`{}`))
+		}))
+		defer server.Close()
+
+		if !NewWorkflowTokenResolver("ephemeral-token").NonSessionary() {
+			t.Fatal("the workflow token resolver must mark its non-sessionary carrier class")
+		}
+		publisher := New(Options{Resolver: NewWorkflowTokenResolver("ephemeral-token"), APIBaseURL: server.URL, HTTPClient: server.Client()})
+		_, err := publisher.InspectAppPermissions(context.Background(), testAppPermissionQuery(server))
+		assertProblem(t, err, problem.CodeConfigurationUnavailable)
+		typed, ok := problem.As(err)
+		if !ok || typed.Field != "GitHub App permission classification" {
+			t.Fatalf("failure must name the permission classification field: %#v", typed)
+		}
+		if !errors.Is(err, port.ErrAppPermissionProbeInapplicable) {
+			t.Fatalf("failure must wrap the inapplicable sentinel: %v", err)
+		}
+		if len(paths) != 0 {
+			t.Fatalf("the carrier-class verdict must not probe the network: %v", paths)
 		}
 	})
 
