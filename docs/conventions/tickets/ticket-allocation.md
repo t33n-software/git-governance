@@ -74,6 +74,31 @@ platform-bound number as "free". A genuine read failure while the
 permission is carried stays fail-closed: only the permission-class fact
 names an absence, never a failing read.
 
+A carrier-class dimension completes the classification law. The permission
+probe is itself bound to the user-session carrier class, because the app
+identity behind a capability is resolved through the installations visible to
+that session. An invocation whose credential carrier binds no GitHub App user
+session — an ephemeral Actions job token, or a broker-minted installation
+credential — has no class fact to measure at all, so the inventory measures
+the governed platform surfaces directly through their repository-scoped ports.
+That direct measurement is a full scan, not a degradation: a holder found
+through it occupies its number exactly like locally measured evidence, and a
+genuine read failure below the direct measurement still fails the inventory
+closed. Naming a surface absent because the class fact is missing, skipping
+the scan, or supplying a standing personal credential or a foreign
+installation identity to force the user-session surface are all forbidden
+forms — the carrier class, not the scope set, is the boundary, and no carrier
+that is not the serving session may produce allocation evidence.
+
+These layers explain the layer logic itself: the developer machine authenticates
+through the governed Device Flow session and therefore measures the class
+fact, while a protected controller lane carries only job-scoped or brokered
+installation credentials and therefore measures the surfaces directly. Neither
+layer substitutes for the other and no measurement result is ever carried
+across an approval gate: every binding point re-measures freshly behind its
+own gate, because a human review gate may hold a dispatch for hours or days
+and any shared-line state may have changed in the meantime.
+
 ### TAL-R006: Canonical discovery
 Next-free-number proposals are derived only from the governed inventory
 capability (help-first re-anchored). PR-title heuristics, fixed page

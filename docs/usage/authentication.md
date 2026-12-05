@@ -127,6 +127,27 @@ Deployments-scoped read, and no org-wide read identity exists. The capability
 classification of the allocation inventory stays a fresh measurement per gate
 invocation and never becomes stored claim state.
 
+### Carrier classes of the permission probe
+
+The permission-class probe resolves the app identity through the installations
+visible to a GitHub App **user** access token — the expiring user-to-server
+token that the local Device Flow issues. Every other carrier class is a
+different identity surface and is never a probe carrier:
+
+| Carrier | GitHub App user session? | Permission probe |
+|---|---|---|
+| Local Device Flow session (`auth login github`) | yes | measures the class fact, fresh per invocation |
+| GitHub CLI human login session | no — GitHub rejects it on the App installation surfaces (`You must authenticate with an access token authorized to a GitHub App, a personal access token, or basic auth`) | not a carrier of this tool |
+| Actions job token (`GITHUB_TOKEN`), broker-minted installation credential | no — an installation credential of an application, typically not even the project's own App | no class fact exists; the governed surfaces are measured directly through their repository-scoped ports |
+
+In a context without a user session the allocation inventory therefore
+measures the platform surfaces directly instead of naming them absent
+(the carrier-class branch of TAL-R005): a holder found that way occupies its
+ticket number exactly like locally measured evidence, and a genuine read
+failure below the direct measurement keeps failing the inventory closed. No
+standing token is created, stored, or borrowed to force the user-session
+surface — the carrier class, not the scope set, is the boundary.
+
 ## Session status and logout with several app classes
 
 `auth status github` reports every session bound to the selected repository —
