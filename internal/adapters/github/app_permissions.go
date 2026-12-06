@@ -55,6 +55,9 @@ func (publisher *Publisher) InspectAppPermissions(
 			Remediation: "inspect one of the governed credential capabilities",
 		})
 	}
+	if nonSessionary, ok := publisher.resolver.(NonSessionaryCarrier); ok && nonSessionary.NonSessionary() {
+		return port.AppPermissionSnapshot{}, appPermissionInapplicableProblem()
+	}
 	apiBase, repository, err := publisher.lifecycleTarget(query.RemoteURL)
 	if err != nil {
 		return port.AppPermissionSnapshot{}, err
@@ -165,6 +168,24 @@ func appEndpoint(base *url.URL, path string, query url.Values) *url.URL {
 		endpoint.RawQuery = query.Encode()
 	}
 	return &endpoint
+}
+
+// appPermissionInapplicableProblem is the named carrier-class verdict of a
+// context that binds no GitHub App user session: the permission-class question
+// has no measurable answer there, so the allocation inventory measures the
+// governed surfaces directly through their repository-scoped ports instead of
+// naming an absence. The wrapped sentinel keeps the carrier-class distinction
+// visible for callers and never substitutes for a genuine read failure.
+func appPermissionInapplicableProblem() error {
+	return problem.Wrap(problem.Details{
+		Code:        problem.CodeConfigurationUnavailable,
+		Category:    problem.CategoryConfig,
+		Field:       "GitHub App permission classification",
+		Actual:      "an ephemeral job token without a bound GitHub App user session",
+		Expected:    "a GitHub App user session to read its own app installations",
+		Rule:        "the provider app permission discovery measures the serving session of one governed capability",
+		Remediation: "the allocation inventory measures the governed surfaces directly through their repository ports in carrier contexts without a user session",
+	}, port.ErrAppPermissionProbeInapplicable)
 }
 
 func appPermissionProblem(field, actual, expected, remediation string) error {

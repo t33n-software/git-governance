@@ -184,6 +184,17 @@ func (capability CredentialCapability) Valid() bool {
 // basis of a capability-scoped absent surface, never a silent skip.
 var ErrCapabilitySessionMissing = errors.New("no configured GitHub App session carries the requested permission class")
 
+// ErrAppPermissionProbeInapplicable marks the named carrier-class verdict that
+// the credential carrier serving the invocation binds no GitHub App user
+// session at all, so the permission-class question has no measurable answer in
+// this context. It is deliberately distinct from ErrCapabilitySessionMissing:
+// that sentinel reports a bound session whose app class lacks the permission
+// and names the surface absent, while this sentinel directs the caller to
+// measure the governed surface directly through its repository-scoped port. It
+// is never a silent skip and it never covers a genuine read failure, which
+// keeps failing the inventory closed.
+var ErrAppPermissionProbeInapplicable = errors.New("the credential carrier has no user-session semantics for the app permission probe")
+
 // AppPermissionCarries reports whether a permission snapshot carries one
 // permission class at read or write level. A missing or unknown key means the
 // app class does not carry the capability.

@@ -39,4 +39,21 @@ func (resolver *WorkflowTokenResolver) Resolve(ctx context.Context, _ Credential
 	return resolver.token, nil
 }
 
+// NonSessionaryCarrier marks a credential resolver whose carrier is an
+// ephemeral job token without any GitHub App user session. Surfaces that are
+// bound to the user-session carrier class have no measurable class fact in such
+// a context; the app permission probe reports the named inapplicable verdict
+// instead of forcing the surface or borrowing a foreign app identity.
+type NonSessionaryCarrier interface {
+	// NonSessionary reports that the resolver carries no GitHub App user session.
+	NonSessionary() bool
+}
+
+// NonSessionary marks the workflow token resolver as a carrier context that
+// binds no GitHub App user session.
+func (resolver *WorkflowTokenResolver) NonSessionary() bool {
+	return true
+}
+
 var _ CredentialResolver = (*WorkflowTokenResolver)(nil)
+var _ NonSessionaryCarrier = (*WorkflowTokenResolver)(nil)
