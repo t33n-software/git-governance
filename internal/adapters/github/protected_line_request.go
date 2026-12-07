@@ -27,14 +27,6 @@ const (
 	protectedLineRequestWorkflow    = "release-control.yml"
 	protectedLineExecutorWorkflow   = "execute-protected-line-request.yml"
 	protectedLineExecutorJobName    = "Execute bound protected-line request"
-	// protectedLineRequestAnchorRef anchors the durable request record to the
-	// repository default branch. The record is an audit artifact, not a code
-	// deployment: the authorized source revision is bound immutably in the
-	// payload, and the executor and finalizer validate it from the record.
-	// Anchoring the record to the source SHA would instead couple its creation
-	// to the source commit's branch relationship and fail closed whenever the
-	// source line is behind the default branch.
-	protectedLineRequestAnchorRef   = "main"
 	protectedLineRequestTTL         = 4 * time.Hour
 	protectedLineDeploymentPageSize = 100
 	protectedLineDeploymentMaxPages = 10
@@ -474,14 +466,29 @@ func validateProtectedLineAuthorization(request port.ProtectedLineRequestAuthori
 	return nil
 }
 
+// createProtectedLineDeployment persists the durable request record as a
+// provider deployment anchored to the approved immutable source revision.
+// The record is an audit artifact, not a code deployment: its anchor is the
+// exact full commit SHA the request controller resolved and bound in the
+// payload, never a branch name. A branch-name anchor would couple record
+// creation to the rolling branch tip and its status rollup, mixing post-merge
+// evidence runs and pull-request-only contexts into the authorization surface.
+// The anchored revision is immutable, review-carried, and measured directly.
 func (publisher *Publisher) createProtectedLineDeployment(
 	ctx context.Context,
 	apiBase *url.URL,
 	repository repositoryRef,
 	record releaserequest.Request,
 ) (deploymentResponse, error) {
+	if !isFullCommitID(record.SourceSHA()) {
+		return deploymentResponse{}, protectedLineProblem(
+			"protected-line request anchor",
+			"a full immutable source commit SHA as the durable record anchor",
+			"resolve the authorized source revision before persisting the request record",
+		)
+	}
 	body, _ := json.Marshal(createDeploymentRequest{
-		Ref:                   protectedLineRequestAnchorRef,
+		Ref:                   record.SourceSHA(),
 		Task:                  protectedLineRequestTask,
 		Environment:           protectedLineRequestEnvironment,
 		AutoMerge:             false,

@@ -46,11 +46,12 @@ func TestProtectedLineRequestAuthorization(t *testing.T) {
 				var body createDeploymentRequest
 				decodeJSON(t, request, &body)
 				payload = body.Payload
-				// The durable request record anchors to the repository default
-				// branch, never to the source SHA: the authorized source revision
-				// stays bound in the payload, and anchoring to the source SHA would
-				// fail closed whenever the source line is behind the default branch.
-				if body.Ref != protectedLineRequestAnchorRef || body.Task != protectedLineRequestTask ||
+				// The durable request record anchors to the approved immutable
+				// source revision, never to a branch name: a branch-name anchor
+				// would couple record creation to the rolling branch tip and its
+				// status rollup, mixing post-merge evidence runs and
+				// pull-request-only contexts into the authorization surface.
+				if body.Ref != strings.Repeat("a", 40) || body.Task != protectedLineRequestTask ||
 					body.Environment != protectedLineRequestEnvironment || body.AutoMerge ||
 					body.TransientEnvironment || body.ProductionEnvironment {
 					t.Fatalf("deployment request = %#v", body)
@@ -1026,6 +1027,21 @@ func TestProtectedLineRequestProviderHTTPFailurePaths(t *testing.T) {
 func TestProtectedLineRequestLowLevelProviderBoundaries(t *testing.T) {
 	now := time.Date(2026, time.August, 10, 12, 0, 0, 0, time.UTC)
 	record := protectedLineRecord(t, now, releaserequest.StateAwaitingExecutionApproval, "")
+
+	t.Run("refuses to anchor a record without a full immutable source revision", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			t.Fatalf("unanchored request record reached the provider %s", request.URL.Path)
+		}))
+		defer server.Close()
+		if _, err := protectedLinePublisher(server).createProtectedLineDeployment(
+			context.Background(),
+			mustAPIBase(t, server.URL),
+			repositoryRef{host: strings.TrimPrefix(server.URL, "https://"), owner: "acme", name: "governance"},
+			releaserequest.Request{},
+		); err == nil {
+			t.Fatal("missing source anchor error = nil")
+		}
+	})
 
 	t.Run("rejects deployment create responses without a durable ID", func(t *testing.T) {
 		for _, response := range []struct {
