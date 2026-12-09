@@ -68,6 +68,7 @@ type createDeploymentRequest struct {
 	Task                  string               `json:"task"`
 	Environment           string               `json:"environment"`
 	AutoMerge             bool                 `json:"auto_merge"`
+	RequiredContexts      []string             `json:"required_contexts"`
 	Payload               protectedLinePayload `json:"payload"`
 	TransientEnvironment  bool                 `json:"transient_environment"`
 	ProductionEnvironment bool                 `json:"production_environment"`
@@ -474,6 +475,13 @@ func validateProtectedLineAuthorization(request port.ProtectedLineRequestAuthori
 // creation to the rolling branch tip and its status rollup, mixing post-merge
 // evidence runs and pull-request-only contexts into the authorization surface.
 // The anchored revision is immutable, review-carried, and measured directly.
+// The record declares an explicitly empty required_contexts set. Omitting
+// that field would make the provider verify every unique context of the
+// anchored revision, coupling audit persistence to pending runs of that
+// revision - for example the post-merge suite of the source line inside a
+// release window. An empty set writes the durable authorization without that
+// coupling; merge enforcement of required contexts stays with the branch
+// rulesets, which is the layer that owns it.
 func (publisher *Publisher) createProtectedLineDeployment(
 	ctx context.Context,
 	apiBase *url.URL,
@@ -492,6 +500,7 @@ func (publisher *Publisher) createProtectedLineDeployment(
 		Task:                  protectedLineRequestTask,
 		Environment:           protectedLineRequestEnvironment,
 		AutoMerge:             false,
+		RequiredContexts:      []string{},
 		Payload:               protectedLinePayloadFromRequest(record),
 		TransientEnvironment:  false,
 		ProductionEnvironment: false,
