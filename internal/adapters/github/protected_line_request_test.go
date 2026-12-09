@@ -1,9 +1,11 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,16 +45,31 @@ func TestProtectedLineRequestAuthorization(t *testing.T) {
 					writeProtectedLineJSON(t, writer, []deploymentResponse{})
 					return
 				}
+				rawBody, readErr := io.ReadAll(request.Body)
+				if readErr != nil {
+					t.Fatalf("read deployment request body: %v", readErr)
+				}
 				var body createDeploymentRequest
-				decodeJSON(t, request, &body)
+				if err := json.Unmarshal(rawBody, &body); err != nil {
+					t.Fatalf("decode deployment request body: %v", err)
+				}
 				payload = body.Payload
 				// The durable request record anchors to the approved immutable
 				// source revision, never to a branch name: a branch-name anchor
 				// would couple record creation to the rolling branch tip and its
 				// status rollup, mixing post-merge evidence runs and
 				// pull-request-only contexts into the authorization surface.
+				// The record additionally declares an explicitly empty
+				// required_contexts array on the wire: an omitted field would
+				// make the provider verify every context of the anchored
+				// revision, while the empty set persists the durable record
+				// without coupling audit writes to that revision's pending runs.
+				if !bytes.Contains(rawBody, []byte(`"required_contexts":[]`)) {
+					t.Fatalf("deployment request omits the empty required_contexts declaration: %s", rawBody)
+				}
 				if body.Ref != strings.Repeat("a", 40) || body.Task != protectedLineRequestTask ||
 					body.Environment != protectedLineRequestEnvironment || body.AutoMerge ||
+					body.RequiredContexts == nil || len(body.RequiredContexts) != 0 ||
 					body.TransientEnvironment || body.ProductionEnvironment {
 					t.Fatalf("deployment request = %#v", body)
 				}
