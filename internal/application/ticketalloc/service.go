@@ -69,7 +69,9 @@ type Dependencies struct {
 	// provider app identity fresh per inventory invocation. It is required
 	// whenever a platform surface port is wired, because the classification
 	// of a configured platform surface is decided from the app class and
-	// never from a read failure.
+	// never from a read failure. A carrier context that binds no GitHub App
+	// user session reports the named inapplicable verdict, and the platform
+	// surfaces are then measured directly through their repository ports.
 	AppPermissions port.AppPermissionInspector
 }
 
@@ -223,10 +225,15 @@ func (service *Service) Inventory(ctx context.Context, repository port.Repositor
 
 	if service.dependencies.PullRequests != nil {
 		permissions, err := service.appPermissions(ctx, repository, remoteURL, port.CapabilityPullRequests)
-		if err != nil && !errors.Is(err, port.ErrCapabilitySessionMissing) {
+		// A carrier context without a user session has no class fact to
+		// measure, so the surface is measured directly through its
+		// repository port; a genuine read failure below that measurement
+		// still fails the inventory closed (TAL-R005).
+		directMeasurement := errors.Is(err, port.ErrAppPermissionProbeInapplicable)
+		if err != nil && !directMeasurement && !errors.Is(err, port.ErrCapabilitySessionMissing) {
 			return Allocation{}, err
 		}
-		if !appPermissionCarries(permissions, appPermissionPullRequests) {
+		if !directMeasurement && !appPermissionCarries(permissions, appPermissionPullRequests) {
 			allocation.Surfaces = append(allocation.Surfaces, SurfaceStatus{
 				Surface: SurfacePullRequestTitles,
 				State:   SurfaceAbsent,
@@ -266,10 +273,15 @@ func (service *Service) Inventory(ctx context.Context, repository port.Repositor
 
 	if service.dependencies.ProtectedLineRequests != nil {
 		permissions, err := service.appPermissions(ctx, repository, remoteURL, port.CapabilityDeployments)
-		if err != nil && !errors.Is(err, port.ErrCapabilitySessionMissing) {
+		// The carrier-class branch of TAL-R005: without a user session there
+		// is no class fact, so the durable request records are read directly
+		// through the lifecycle port and a genuine read failure stays
+		// fail-closed.
+		directMeasurement := errors.Is(err, port.ErrAppPermissionProbeInapplicable)
+		if err != nil && !directMeasurement && !errors.Is(err, port.ErrCapabilitySessionMissing) {
 			return Allocation{}, err
 		}
-		if !appPermissionCarries(permissions, appPermissionDeployments) {
+		if !directMeasurement && !appPermissionCarries(permissions, appPermissionDeployments) {
 			allocation.Surfaces = append(allocation.Surfaces, SurfaceStatus{
 				Surface: SurfaceProtectedLineRequests,
 				State:   SurfaceAbsent,

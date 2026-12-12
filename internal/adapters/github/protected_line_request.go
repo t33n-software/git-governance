@@ -27,14 +27,6 @@ const (
 	protectedLineRequestWorkflow    = "release-control.yml"
 	protectedLineExecutorWorkflow   = "execute-protected-line-request.yml"
 	protectedLineExecutorJobName    = "Execute bound protected-line request"
-	// protectedLineRequestAnchorRef anchors the durable request record to the
-	// repository default branch. The record is an audit artifact, not a code
-	// deployment: the authorized source revision is bound immutably in the
-	// payload, and the executor and finalizer validate it from the record.
-	// Anchoring the record to the source SHA would instead couple its creation
-	// to the source commit's branch relationship and fail closed whenever the
-	// source line is behind the default branch.
-	protectedLineRequestAnchorRef   = "main"
 	protectedLineRequestTTL         = 4 * time.Hour
 	protectedLineDeploymentPageSize = 100
 	protectedLineDeploymentMaxPages = 10
@@ -76,6 +68,7 @@ type createDeploymentRequest struct {
 	Task                  string               `json:"task"`
 	Environment           string               `json:"environment"`
 	AutoMerge             bool                 `json:"auto_merge"`
+	RequiredContexts      []string             `json:"required_contexts"`
 	Payload               protectedLinePayload `json:"payload"`
 	TransientEnvironment  bool                 `json:"transient_environment"`
 	ProductionEnvironment bool                 `json:"production_environment"`
@@ -474,17 +467,40 @@ func validateProtectedLineAuthorization(request port.ProtectedLineRequestAuthori
 	return nil
 }
 
+// createProtectedLineDeployment persists the durable request record as a
+// provider deployment anchored to the approved immutable source revision.
+// The record is an audit artifact, not a code deployment: its anchor is the
+// exact full commit SHA the request controller resolved and bound in the
+// payload, never a branch name. A branch-name anchor would couple record
+// creation to the rolling branch tip and its status rollup, mixing post-merge
+// evidence runs and pull-request-only contexts into the authorization surface.
+// The anchored revision is immutable, review-carried, and measured directly.
+// The record declares an explicitly empty required_contexts set. Omitting
+// that field would make the provider verify every unique context of the
+// anchored revision, coupling audit persistence to pending runs of that
+// revision - for example the post-merge suite of the source line inside a
+// release window. An empty set writes the durable authorization without that
+// coupling; merge enforcement of required contexts stays with the branch
+// rulesets, which is the layer that owns it.
 func (publisher *Publisher) createProtectedLineDeployment(
 	ctx context.Context,
 	apiBase *url.URL,
 	repository repositoryRef,
 	record releaserequest.Request,
 ) (deploymentResponse, error) {
+	if !isFullCommitID(record.SourceSHA()) {
+		return deploymentResponse{}, protectedLineProblem(
+			"protected-line request anchor",
+			"a full immutable source commit SHA as the durable record anchor",
+			"resolve the authorized source revision before persisting the request record",
+		)
+	}
 	body, _ := json.Marshal(createDeploymentRequest{
-		Ref:                   protectedLineRequestAnchorRef,
+		Ref:                   record.SourceSHA(),
 		Task:                  protectedLineRequestTask,
 		Environment:           protectedLineRequestEnvironment,
 		AutoMerge:             false,
+		RequiredContexts:      []string{},
 		Payload:               protectedLinePayloadFromRequest(record),
 		TransientEnvironment:  false,
 		ProductionEnvironment: false,
