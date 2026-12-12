@@ -22,6 +22,22 @@ then dispatches the bound executor. It finishes at
 `awaiting_execution_approval`; it does not poll the executor and does not
 claim that a release line exists.
 
+The durable record anchors to the approved immutable source revision, never to
+a branch name: every mutation of a protected shared line is a release event,
+and the record proves the exact reviewed revision the executor must produce.
+Anchoring to a rolling branch tip would couple record creation to that tip's
+status rollup, mixing post-merge evidence runs and pull-request-only contexts
+into the authorization surface.
+
+The record declaration sends an explicitly empty `required_contexts` array.
+Omitting that field would make the provider verify every unique status context
+of the anchored revision, so persisting the audit record would wait on runs
+that revision happens to carry — for example the post-merge suite of the source
+line inside a release window. An empty set writes the durable record without
+that coupling. This is not a merge gate: enforcement of required contexts on
+shared lines stays owned by the branch rulesets, and the executor keeps
+validating the bound revision independently.
+
 ## Functional release-control lanes
 
 The repository does not use one generic `release` environment as a shared
