@@ -72,7 +72,7 @@ require (
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/t33n-software/go-quality-authority v1.1.0 // indirect
 	github.com/t33n-software/license-hub v1.0.0 // indirect
-	github.com/t33n-software/repository-governance v1.2.0 // indirect
+	github.com/t33n-software/repository-governance v1.3.0 // indirect
 	github.com/tidwall/jsonc v0.3.3 // indirect
 	github.com/urfave/cli/v3 v3.14.0 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
