@@ -16,6 +16,6 @@ jobs:
     name: Quality gates
     permissions:
       contents: read
-    uses: t33n-software/repository-governance/.github/workflows/reusable-ci-go.yml@163bc21ca2120058a04555ef0dcc4eebb7fa39a2
+    uses: t33n-software/repository-governance/.github/workflows/reusable-ci-go.yml@1142b5f17ab2708d64b4ec47a902e56e8891a8b1
     with:
       quality_class: full
