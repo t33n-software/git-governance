@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Set up controlled Go
-        uses: t33n-software/repository-governance/.github/actions/setup-controlled-go@397b6d987a624f176eb234829ae045cf4022f3e4
+        uses: t33n-software/repository-governance/.github/actions/setup-controlled-go@1142b5f17ab2708d64b4ec47a902e56e8891a8b1
         with:
           goos: linux
           goarch: amd64
