@@ -288,7 +288,8 @@ Der Agent führt diese Zustandsflächen jederzeit explizit:
 
 ```text
 - current_branch_class = shared_line | official_working | scratch | unborn | detached | unknown
-- current_branch_pr_state = unchecked | none | open | merged | unknown
+- current_branch_pr_state = unchecked | none | open | merged | closed | unknown
+- pr_revalidation_state = not_required | fresh_open | merged_handoff | closed_boundary | unknown
 - mutation_embargo = active | released | not_required
 - mutation_release_channel = workflow_start | confirmed_continuation | none
 - active_task_pattern = ticket | hotfix | release | support | exploration | diagnostic | bootstrap | unbound
@@ -375,6 +376,7 @@ Zusatznachweise, nur bei Betroffenheit:
 - ticket_binding_confirmed          (Benutzer hat Vorschlag oder Ersatzwerte bestätigt)
 - provider_session_verified         (Aufgabenmuster mit Provider-Publikation; genau einmal pro Scope)
 - current_branch_pr_state_checked   (Start auf einer official_working Branch)
+- current_branch_pr_state_rechecked (Weiterführungsanfrage im selben Kontextfenster nach PR_CREATED: nur ein Ausführungsergebnis von `workflow ticket status` an der aktuellen Frontier genügt; der Startwert ist niemals Fortsetzungsnachweis)
 - deferred_initialization_completed (erster aufgabenführender Turn nach einer Fragephase)
 - shared_line_refresh_checked   (Phasen-Eintritt der Discovery: der erste Lesezugriff auf den lokalen Shared-Line-Baum verlangt ihn vorher; ebenso wenn die Worktree-Akquisitionsbasis von ihm abhängt)
 ```
@@ -503,6 +505,17 @@ Vor jeder Mutation:
    Fortsetzungsentscheidung auf einer `official_working`-Branch.
 6. Bewahre alle fremden oder unklaren Änderungen unverändert.
 
+Hat derselbe Kontextfenster-Verlauf bereits `PR_CREATED` erreicht und trifft im
+selben Verlauf eine neue Task-Anfrage auf dieselbe offizielle Working-Branch, ist
+der Intake-Zeitwert `current_branch_pr_state` veraltet und niemals Fortsetzungsbeweis:
+Der Agent dispatcht dann genau einmal `workflow ticket status` für die Ticket-ID
+dieses Review-Kontextes (Help-first, Klasse S2; eine Invocation je Frontier, keine
+Turn-Kaskade) und bindet dessen gemessenes Ergebnis an `pr_revalidation_state =
+fresh_open | merged_handoff | closed_boundary`; ohne verfügbare Provider-Evidenz
+bindet er `unknown` fail-closed statt zu raten. Der Nachweis
+`current_branch_pr_state_rechecked` bindet diese Frontier; erst seine Messung
+entscheidet über die Zeilen der Matrix in [3.3].
+
 Ermittelt die Branch-Prüfung ein Repository ohne Commits und ohne Refs (der
 `doctor`-Nachweis „repository has no commits" oder ein fehlschlagender
 HEAD-Beweis), bindet der Agent den Branch-Kontext `unborn`: Es existiert noch
@@ -614,6 +627,9 @@ Sie ist nicht automatisch Architekturautorität für eine neue Aufgabe.
 | `official_working`-Branch mit `current_branch_pr_state = open` oder `merged` und einer neuen, unabhängigen Aufgabe | Abgeschlossene Übergabe: keine Fortsetzungsprüfung und keine Fortsetzungsfrage; direkter Einstieg in den neuen Ticket-Intake; die bestehende Branch bleibt unverändert erhalten |
 | Neue unabhängige Aufgabe ohne gebundenen neuen Branch-Plan bei `current_branch_pr_state = none` oder `unknown` | Fortsetzungsentscheidung beim Benutzer einholen |
 | Explizit gebundener neuer Ticket-/Special-Workflow bei sauberem Worktree | Bestehende Branch erhalten und neuen Workflow starten |
+| Fortsetzungsanfrage im selben Fenster nach PR_CREATED, gemessener Zustand `fresh_open` | Keine Interaktion: genau eine Statuszeile `🌱 Weiterführung: PR <nr> offen, Commit im bestehenden Review-Kontext`, und die bestehende Fortsetzungslogik gilt unverändert |
+| Fortsetzungsanfrage im selben Fenster nach PR_CREATED, gemessener Zustand `merged_handoff` | Terminaler Review-Kontext: interaktiver Vorschlag, die Folgearbeit als neues Ticket auf frischem Task-Worktree zu beginnen — derselbe Initialworkflow einschließlich [4.5]-Key-Vorschlag und Bestätigung; die gemergte Branch bleibt unverändert erhalten |
+| Fortsetzungsanfrage im selben Fenster nach PR_CREATED, gemessener Zustand `closed_boundary` | Interaktive Randentscheidung beim Akteur (offenen Review-Kontext weiterführen, abschließen, oder neu starten); niemals automatischer Neustart und niemals automatische Löschung |
 | Dirty Worktree, aktive Git-Operation oder widersprüchlicher Scope | `WAITING_FOR_USER_DECISION` |
 
 Eine `official_working`-Branch mit einem bereits erstellten Pull Request ist
@@ -753,7 +769,7 @@ Der verbindliche Einstieg ergibt sich aus der Schnittstelle von
 | `shared_line` | `release` / `support` | Embargo aktiv; vollständige Discovery und Report-/Antwort-Release samt [4.5]-Key-Vorschlag in einer Nutzerentscheidung; nach Bestätigung: `workflow worktree start` mit der Lane-Basis der betroffenen Linie gemäß [3.1] (für Dispatch-Endpunkte ohne lokale Branch-Erzeugung trägt der Worktree den Dispatch); im Worktree der passende `workflow release`-Pfad |
 | `shared_line` | `exploration` | Embargo aktiv; vollständige Discovery vor jeder Akquisition; Scratch entsteht nur über den governeten Ticket-Workflow-Pfad, nie auf der Shared Line selbst |
 | `shared_line` | `diagnostic` | Embargo bleibt aktiv und braucht keine Aufhebung; read-only Endpunkte und Help; keine Mutation, kein Worktree |
-| `official_working` | Fortsetzung desselben Tickets | Fortsetzungslogik aus [3.3]; fehlende Evidenz ab frühestem Gate nachholen |
+| `official_working` | Fortsetzung desselben Tickets | Fortsetzungslogik aus [3.3]; fehlende Evidenz ab frühestem Gate nachholen; trägt derselbe Fensterverlauf bereits `PR_CREATED`, zuerst der einmalige Frontier-Recheck aus [3.1] — `fresh_open` setzt fort, `merged_handoff` startet interaktiv ein neues Ticket, `closed_boundary` fragt die Randentscheidung |
 | `official_working` | neue, andere Aufgabe | Pull-Request-Zustand der Branch prüfen ([3.1]): bei `open` oder `merged` abgeschlossene Übergabe — direkter neuer Ticket-Intake ohne Fortsetzungsfrage; bei `none` oder `unknown` Fortsetzungsentscheidung beim Benutzer einholen |
 | `scratch` | `exploration` | Scratch-Regeln aus [4.8]; Überführung nur kontrolliert auf die offizielle Branch |
 | `unborn` | `bootstrap` | Kein Embargo; Intake (Ticket der Geburt); dann `workflow bootstrap`; das initiale Content-Set entsteht vor der Geburt auf dem ungeborenen Repository; ein fremder oder abbruchbedingter Pre-Staging-Zustand wird vor der Geburt über `workflow bootstrap recover` governet restauriert |
@@ -1008,6 +1024,7 @@ Klassenwahrheit der Tabelle bleibt.
 | Endpoint | Ebene | Wann er erforderlich ist | Ergebnisgrenze |
 |---|---|---|---|
 | `workflow ticket inventory` | RO | Next-free-/Belegtheits-Inventur vor Ticket-Intake | Keine Mutation |
+| `workflow ticket status` | RO | Frontier-Revalidierung des Pull-Request-Zustands nach PR_CREATED vor jeder Fortsetzungsentscheidung im selben Fenster ([3.1]) | Reiner Live-Query: kein Fetch, keine Mutation, keine Bestätigung; meldet den Provider-Zustand des neuesten Records (`open`, `merged`, `closed`, `none`) samt lokaler Allokations-Evidenz; ohne Provider-Evidenz fail-closed `CONFIGURATION_UNAVAILABLE` |
 | `workflow ticket start` | E1 | Einen neuen offiziellen regulären Ticket-Workflow starten; einziger zulässiger Pfad zur Erzeugung einer regulären Ticket-Branch | Erstellt offiziellen Branch; optional Scratch nur nach Entscheidung |
 | `workflow ticket publish` | E1 | Offiziellen Branch validieren, synchronisieren, pushen und PR vorbereiten | Vollständige Publish-Gates; Provider-PR nur bei expliziter Anforderung |
 | `branch create` | E2 | Nur wenn kein vollständiger Workflow diese begrenzte Aktion anbietet; insbesondere reaktive Scratch-Erstellung | Keine Ticket-Branch-Erstellung, kein Ersatz für `workflow ticket start`, kein Reparaturvehikel für Mutation-vor-Workflow |
@@ -1488,6 +1505,7 @@ die dieser Invocation zugrunde liegt ([0.2.1]).
 ```text
 🧭 Branch context | branch=<value> | class=<shared_line|official_working|scratch|unborn|detached> | pr_state=<unchecked|none|open|merged|unknown> | decision=<value> | cli=<PASS|FAIL> | anchor=<per-call|scoped|re-anchored>
 🧭 Guard | embargo=<active|released|not_required> | release_channel=<workflow_start|confirmed_continuation|none> | reverify=<PASS|FAIL>
+🧭 Revalidation | ticket=<value> | state=<open|merged|closed|none|unknown> | decision=<continue|new-ticket|boundary|fallback> | anchor=<scoped|re-anchored>
 🎯 Task | pattern=<ticket|hotfix|release|support|exploration|diagnostic|bootstrap> | ticket=<value>
 🎯 Discovery | level=<inventory|unavailable> | surfaces_scanned=<count> | release_records_scanned=<count> | proposal=<key-ticket|none> | binding=<confirmed|override|declined>
 🎯 Execution level | level=<workflow|command|raw_git> | endpoint=<value> | coverage=<covered|gap-named>
@@ -1554,6 +1572,15 @@ Der Agent darf niemals:
   ausdrückliche Benutzerbestätigung binden;
 - PR-Evidenz erfinden oder eine nicht ausgeführte Erkennung als ausgeführt
   behaupten;
+- nach `PR_CREATED` im selben Kontextfenster committen, stagen oder publizieren,
+  ohne den einmaligen Frontier-Recheck `workflow ticket status` ausgeführt zu
+  haben — ein gemergter neuester Record macht den Review-Kontext terminal;
+- den Intake-Zeitwert `current_branch_pr_state` oder einen Zustand aus einem
+  früheren Frontier als Fortsetzungsnachweis einer späteren Weiterführungs-
+  anfrage verwenden — der Recheck-Nachweis bindet an genau eine Frontier;
+- den Statusquery turn-weise wiederholen, sein Ergebnis simulieren oder den
+  Pull-Request-Zustand aus Gedächtnis, Gesprächshistorie oder Zeitangaben statt
+  aus dem realen Ausführungsergebnis ableiten;
 - anonyme API-Zugriffe auf nicht-öffentliche Repositories versuchen;
 - nach gescheiterter oder abgelehnter Erkennung die Stopp-Sequenz
   `WAITING_FOR_TICKET` überspringen;

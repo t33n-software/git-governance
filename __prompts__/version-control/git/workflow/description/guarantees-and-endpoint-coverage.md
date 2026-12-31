@@ -67,6 +67,12 @@ The combined adapter and core guarantee:
   recorded lane base — and refuse every loss-bearing class fail-closed;
   nothing runs in the background and the allocation inventory stays a pure
   read surface;
+- the same-window continuation frontier after `PR_CREATED` revalidates the
+  pull-request state through exactly one governed `workflow ticket status`
+  dispatch — merged contexts restart as a new ticket interactively, open
+  contexts continue with a single status line, closed contexts ask the actor
+  boundary decision — while the binary refuses continuation pushes into a
+  merged review context with `BRANCH_PULL_REQUEST_MERGED`;
 - Scratch is selected through a decision matrix instead of created by default;
 - current GOV-42 main-hotfix delivery endpoints and controller boundaries are represented;
 - unavailable binary or protected-controller capability fails closed;
@@ -90,6 +96,8 @@ The portable core requires Help-first discovery for the current CLI's:
 branch, commit, policy, doctor, validation and authentication endpoints
 canonical message-file construction through the governed scaffold endpoint
 ticket start and publication workflows
+read-only ticket status revalidation of the live pull-request state at the
+continuation frontier
 worktree acquisition, inventory and removal lifecycle workflows
 governed branch hygiene: controlled removal of one completed local working
 branch and evidence-based prune of completed branches

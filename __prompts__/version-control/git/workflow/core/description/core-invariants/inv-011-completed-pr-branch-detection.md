@@ -33,7 +33,18 @@ pull request's scope — review feedback or a requested change — remains a
 valid continuation under the unchanged existing rules. When the probe is
 unavailable (`unknown`), the previous continuation decision applies unchanged.
 
-The checked-out branch is evidence, never intent: a developer may have
+The same-window continuation frontier carries its own recheck: once the window
+reached `PR_CREATED`, the intake-time value is stale and never continuation
+proof. The agent dispatches `workflow ticket status` exactly once per
+continuation request and binds its measured result to `pr_revalidation_state`:
+`merged` makes the review context terminal — follow-up work starts as a new
+ticket through the existing initial workflow including the proactive key
+proposal; `open` continues with a single status line and no interaction;
+`closed` asks the actor boundary decision. The binary refuses a continuation
+push into a merged review context with `BRANCH_PULL_REQUEST_MERGED`, so the
+prompt rule and the programmatic enforcement share one measurement.
+
+The checked-out branch is evidence, never intent:
 switched branches manually between sessions, so the continuation decision
 binds to probed states (worktree, active operations, pull-request state),
 never to the mere presence of a branch.
@@ -58,7 +69,12 @@ the workspace on the ticket branch.
 The core probes the branch's pull-request state at intake, treats an open or
 merged pull request as a completed handoff for any new independent task, and
 expects the post-publication workspace to be back on the `develop`
-integration line.
+integration line. For a same-window continuation after `PR_CREATED`, it
+revalidates through exactly one execution-origin dispatch of the governed
+`workflow ticket status` query bound to the frontier, routes `merged` to the
+interactive new-ticket restart, `open` to the silent continuation line, and
+`closed` to the actor boundary decision, with the [10] prohibitions forbidding
+stale-value reuse, per-turn sweeps, and memory-derived states.
 
 **Affected Files:**
 
@@ -68,6 +84,9 @@ integration line.
 || `core/prompt.md` | Intake decision matrix | Section [4.3] |
 || `core/prompt.md` | Post-publication workspace expectation | Section [8] |
 || `core/prompt.md` | State surface, proof, and audit record | Sections [2.2], [2.3], and [9] |
+|| `core/prompt.md` | Continuation frontier recheck rule and matrix rows | Section [3.1], [3.3] |
+|| `core/prompt.md` | Revalidation status query registration | Section [5.2] |
+|| `core/prompt.md` | Continuation-recheck prohibitions | Section [10] |
 
 **Positive Example(s):**
 
