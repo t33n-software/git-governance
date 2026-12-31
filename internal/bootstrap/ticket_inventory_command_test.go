@@ -1,13 +1,35 @@
 package bootstrap
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/t33n-software/git-governance/internal/application/port"
+	"github.com/t33n-software/git-governance/internal/domain/branch"
 	"github.com/t33n-software/git-governance/internal/domain/problem"
+	"github.com/t33n-software/git-governance/internal/domain/ticket"
 )
+
+// statusEvidenceGit extends the shared command fake with the local allocation
+// surfaces the ticket status query reports: the official branch list and the
+// registered task worktree inventory.
+type statusEvidenceGit struct {
+	*commandGit
+	officials []branch.BranchName
+	entries   []port.WorktreeEntry
+}
+
+func (git *statusEvidenceGit) OfficialBranchesForTicket(context.Context, port.RepositoryIdentity, ticket.ID) ([]branch.BranchName, error) {
+	return append([]branch.BranchName(nil), git.officials...), nil
+}
+
+func (git *statusEvidenceGit) WorktreeList(context.Context, port.RepositoryIdentity) ([]port.WorktreeEntry, error) {
+	return git.entries, nil
+}
+
+var _ port.GitRepository = (*statusEvidenceGit)(nil)
 
 func TestTicketInventoryCommand(t *testing.T) {
 	t.Parallel()
@@ -254,6 +276,44 @@ func TestTicketStatusCommand(t *testing.T) {
 
 		if _, err := executeBootstrapCommand(t, command, args...); err == nil {
 			t.Fatal("ticket status unexpectedly succeeded with a discovery failure")
+		}
+	})
+
+	t.Run("reports the full local evidence fields of the merged completed handoff", func(t *testing.T) {
+		t.Parallel()
+		inner := newCommandGit(t, "develop", nil)
+		base, err := parseBase("origin/develop", "origin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		official, err := branch.ParseName("feature/GOV-129-add-export")
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner.workflowBases = map[string]branch.TargetBase{official.String(): *base}
+		git := &statusEvidenceGit{
+			commandGit: inner,
+			officials:  []branch.BranchName{official},
+			entries:    []port.WorktreeEntry{{Path: "C:/repo-GOV-129", Head: "def", Branch: official.String()}},
+		}
+		command := NewWithRuntime(BuildInfo{Version: "test"}, pruneCommandRuntime(git, []port.PullRequestSummary{mergedRecord}))
+		args := []string{"--interactive", "never", "--output", "json", "workflow", "ticket", "status", "--key", "GOV", "--ticket", "129"}
+
+		output, err := executeBootstrapCommand(t, command, args...)
+		if err != nil {
+			t.Fatalf("ticket status error = %v; output=%q", err, output)
+		}
+		for _, expected := range []string{
+			`"pullRequestState":"merged"`,
+			`"pullRequestNumber":"210"`,
+			`"officialBranches":"feature/GOV-129-add-export"`,
+			`"worktreePath":"C:/repo-GOV-129"`,
+			`"recordedBase":"origin/develop"`,
+			`"remoteBranch":"false"`,
+		} {
+			if !strings.Contains(output, expected) {
+				t.Fatalf("status evidence output missing %q: %q", expected, output)
+			}
 		}
 	})
 }
