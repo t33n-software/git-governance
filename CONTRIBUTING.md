@@ -192,8 +192,7 @@ When a product contract changes, update the relevant local document:
 - `docs/specification/policy-and-validation.md` for grammar and validation;
 - `docs/specification/cli-contract.md` for flags and commands;
 - `docs/architecture/ADR-0001-GO-CLI-TARGET-ARCHITECTURE.md` for architecture;
-- `docs/operations/installation-and-release.md` for delivery;
-- `docs/TRACEABILITY.md` for implementation and verification status.
+- `docs/operations/installation-and-release.md` for delivery.
 
 The repository must remain self-contained. Do not add dependencies on external
 rule files or unpublished documentation.

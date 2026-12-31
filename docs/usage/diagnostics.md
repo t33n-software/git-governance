@@ -105,6 +105,5 @@ Exit codes:
 - [Policy and validation contract](../specification/policy-and-validation.md)
 - [CLI contract](../specification/cli-contract.md)
 - [Installation and release design](../operations/installation-and-release.md)
-- [Product acceptance matrix](../TRACEABILITY.md)
 - [Contributing](../../CONTRIBUTING.md)
 - [Package-manager publication templates](../../packaging/README.md)
