@@ -4,6 +4,7 @@
 - [Task worktree lifecycle](worktrees.md)
 - [Ticket start](tickets/start.md)
 - [Ticket publish](tickets/publish.md)
+- [Ticket status](tickets/status.md)
 - [Resume ticket publication](tickets/resume.md)
 - [Hotfix workflows](hotfix.md)
 - [Hotfix propagation](propagation.md)
