@@ -8,6 +8,7 @@ import (
 	"github.com/t33n-software/git-governance/internal/application/port"
 	"github.com/t33n-software/git-governance/internal/domain/branch"
 	"github.com/t33n-software/git-governance/internal/domain/commitmsg"
+	"github.com/t33n-software/git-governance/internal/domain/problem"
 )
 
 // PublishTicketRequest describes the handoff from completed local work to a
@@ -237,6 +238,9 @@ func (service *TicketService) PushPreparedTicket(
 			"complete any scratch transfer before publishing",
 		)
 	}
+	if err := service.refuseMergedReviewContext(ctx, repository, name); err != nil {
+		return err
+	}
 	validation, err := service.sync.ValidatePrePush(ctx, branchapp.PrePushRequest{
 		Repository:      repository,
 		Name:            name,
@@ -252,4 +256,47 @@ func (service *TicketService) PushPreparedTicket(
 		}
 	}
 	return service.git.Push(ctx, repository, name, validation.Publication == branch.PublicationUnpublished)
+}
+
+// refuseMergedReviewContext closes the push boundary for a ticket branch whose
+// newest pull request record is merged. The merged review context is terminal:
+// continuation work belongs to a fresh ticket through the governed worktree
+// and ticket start chain. Compositions without the provider inventory keep the
+// documented legacy behavior; provider read failures propagate fail-closed.
+func (service *TicketService) refuseMergedReviewContext(
+	ctx context.Context,
+	repository port.RepositoryIdentity,
+	name branch.BranchName,
+) error {
+	if service.pullRequests == nil {
+		return nil
+	}
+	id, isTicket := name.Ticket()
+	if !isTicket {
+		return nil
+	}
+	remoteURL, err := service.git.RemoteURL(ctx, repository)
+	if err != nil {
+		return err
+	}
+	inventory, err := service.pullRequests.ListPullRequests(ctx, port.PullRequestInventoryQuery{
+		Repository: repository,
+		RemoteURL:  remoteURL,
+	})
+	if err != nil {
+		return err
+	}
+	newest, found := newestPullRequestForTicket(inventory, id)
+	if found && string(newest.State) == ticketStatusStateMerged {
+		return problem.New(problem.Details{
+			Code:        problem.CodeBranchPullRequestMerged,
+			Category:    problem.CategoryGovernance,
+			Field:       "pull request continuation",
+			Actual:      name.String(),
+			Expected:    "an open review context for the official ticket branch",
+			Rule:        "a ticket branch whose newest pull request is merged never continues with further pushes",
+			Remediation: "start a fresh ticket through the governed worktree start and ticket start chain",
+		})
+	}
+	return nil
 }

@@ -46,6 +46,7 @@ const (
 	CodeBranchAheadUnmerged           Code = "BRANCH_AHEAD_UNMERGED"
 	CodeBranchCheckedOut              Code = "BRANCH_CHECKED_OUT"
 	CodeBranchPullRequestOpen         Code = "BRANCH_PULL_REQUEST_OPEN"
+	CodeBranchPullRequestMerged       Code = "BRANCH_PULL_REQUEST_MERGED"
 	CodeScratchSourceBranchMissing    Code = "SCRATCH_SOURCE_BRANCH_MISSING"
 	CodeScratchTargetBranchMissing    Code = "SCRATCH_TARGET_BRANCH_MISSING"
 	CodeScratchTargetBranchAmbiguous  Code = "SCRATCH_TARGET_BRANCH_AMBIGUOUS"

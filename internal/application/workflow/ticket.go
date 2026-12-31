@@ -23,6 +23,11 @@ type TicketService struct {
 	quality               port.QualityRunner
 	finalQuality          *branchapp.FinalQualityGate
 	publisher             port.PullRequestPublisher
+	// pullRequests carries the optional provider inventory capability behind the
+	// merged-review-context push guard. Compositions without it keep publishing
+	// under today's behavior; compositions with it refuse to continue a merged
+	// review context instead of silently stacking commits onto it.
+	pullRequests          port.PullRequestInventoryLister
 	integrationLineReturn bool
 	// transportAuthPreflight enables the non-interactive transport probe
 	// before the first push of a publication. Local operator compositions
@@ -79,6 +84,14 @@ func (service *TicketService) WithIntegrationLineReturn(enabled bool) *TicketSer
 // seam instead.
 func (service *TicketService) WithTransportAuthPreflight(enabled bool) *TicketService {
 	service.transportAuthPreflight = enabled
+	return service
+}
+
+// WithPullRequestInventory binds the optional provider inventory capability
+// that measures the review outcome at the push boundary. The publication
+// behavior of compositions without it stays unchanged.
+func (service *TicketService) WithPullRequestInventory(lister port.PullRequestInventoryLister) *TicketService {
+	service.pullRequests = lister
 	return service
 }
 

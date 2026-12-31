@@ -45,6 +45,7 @@ func newTicketWorkflowCommand(application *application) *cobra.Command {
 		newTicketStartCommand(application),
 		newTicketPublishCommand(application),
 		newTicketInventoryCommand(application),
+		newTicketStatusCommand(application),
 	)
 	return command
 }
@@ -217,6 +218,79 @@ func surfacesSummary(surfaces []ticketalloc.SurfaceStatus) string {
 		parts = append(parts, entry)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// newTicketStatusCommand registers the pure read-only pull-request status
+// query for one allocated ticket. The newest provider record is the single
+// merge-truth surface; the command never mutates, never confirms, and never
+// fetches. Compositions without the provider inventory fail closed with the
+// named capability.
+func newTicketStatusCommand(application *application) *cobra.Command {
+	var (
+		keyRaw    string
+		numberRaw string
+	)
+	command := &cobra.Command{
+		Use:   "status",
+		Short: "Read the live pull-request state of one allocated ticket",
+		RunE: withWorkflowInputs(func(command *cobra.Command, inputs *workflowInputSummary) error {
+			services := application.services()
+			repository, err := application.discover(command.Context(), services)
+			if err != nil {
+				return err
+			}
+			key, err := application.resolveKey(command.Context(), services, keyRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("ticket key", key.String())
+			number, err := application.resolveNumber(command.Context(), numberRaw)
+			if err != nil {
+				return err
+			}
+			inputs.add("ticket number", number.String())
+			id := ticket.NewID(key, number)
+			result, err := services.ticketStatus.Status(command.Context(), workflow.TicketStatusRequest{
+				Repository: repository,
+				Ticket:     id,
+			})
+			if err != nil {
+				return err
+			}
+			fields := map[string]string{
+				"ticket":           result.Ticket,
+				"pullRequestState": result.PullRequestState,
+				"remoteBranch":     boolString(result.RemoteBranchPresent),
+				"reason":           result.Reason,
+			}
+			if result.PullRequestNumber != "" {
+				fields["pullRequestNumber"] = result.PullRequestNumber
+			}
+			if len(result.OfficialBranches) > 0 {
+				fields["officialBranches"] = strings.Join(result.OfficialBranches, ", ")
+			}
+			if result.WorktreePath != "" {
+				fields["worktreePath"] = result.WorktreePath
+			}
+			if result.RecordedBase != "" {
+				fields["recordedBase"] = result.RecordedBase
+			}
+			return application.report(command, port.Report{
+				Operation: "workflow.ticket.status",
+				Summary:   "Ticket pull-request status read completed.",
+				Fields:    fields,
+				Data:      result,
+			})
+		}),
+	}
+	// Flag help texts in this file render the value domains of their endpoint;
+	// every flag belongs to exactly one value class and carries its
+	// class-specific help duty. Canonical conventions:
+	// docs/conventions/cli/value-domain-model.md and
+	// docs/conventions/cli/help-contract.md.
+	registerTicketKeyFlag(command, &keyRaw)
+	registerTicketNumberFlag(command, &numberRaw)
+	return command
 }
 
 func newTicketPublishCommand(application *application) *cobra.Command {
