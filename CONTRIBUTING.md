@@ -2,7 +2,7 @@
 
 ## Development prerequisites
 
-- Go 1.27.4; `go.mod` pins `go 1.27` plus `toolchain go1.27.4`
+- Go 1.27.5; `go.mod` pins `go 1.27` plus `toolchain go1.27.5`
 - Git 2.53 or newer recommended
 
 ```powershell
@@ -106,7 +106,7 @@ gate:
 ```json
 {
   "schemaVersion": 4,
-  "toolchain": { "language": "go", "version": "1.27.4" },
+  "toolchain": { "language": "go", "version": "1.27.5" },
   "extends": [],
   "gates": [
     {
@@ -192,8 +192,7 @@ When a product contract changes, update the relevant local document:
 - `docs/specification/policy-and-validation.md` for grammar and validation;
 - `docs/specification/cli-contract.md` for flags and commands;
 - `docs/architecture/ADR-0001-GO-CLI-TARGET-ARCHITECTURE.md` for architecture;
-- `docs/operations/installation-and-release.md` for delivery;
-- `docs/TRACEABILITY.md` for implementation and verification status.
+- `docs/operations/installation-and-release.md` for delivery.
 
 The repository must remain self-contained. Do not add dependencies on external
 rule files or unpublished documentation.

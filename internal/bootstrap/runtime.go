@@ -81,6 +81,7 @@ type services struct {
 	tickets            *workflow.TicketService
 	worktrees          *workflow.WorktreeService
 	branchHygiene      *workflow.BranchHygieneService
+	ticketStatus       *workflow.TicketStatusService
 	releases           *workflow.ReleaseService
 	bootstrap          *workflow.BootstrapService
 	allocation         *ticketalloc.Service

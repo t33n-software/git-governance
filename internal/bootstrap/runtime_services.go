@@ -74,7 +74,8 @@ func (application *application) services() services {
 	tickets := workflow.NewTicketService(branches, sync, git, qualityRunner, publisher).
 		WithScratchMerger(scratch).
 		WithIntegrationLineReturn(integrationLineReturn).
-		WithTransportAuthPreflight(integrationLineReturn)
+		WithTransportAuthPreflight(integrationLineReturn).
+		WithPullRequestInventory(inventoryPullRequests)
 	if finalQuality.Available() {
 		sync.WithFinalQualityGate(finalQuality)
 		tickets.WithFinalQualityGate(finalQuality)
@@ -115,6 +116,7 @@ func (application *application) services() services {
 		allocation:    allocation,
 		worktrees:     workflow.NewWorktreeService(git).WithPullRequestInventory(inventoryPullRequests),
 		branchHygiene: workflow.NewBranchHygieneService(git).WithPullRequestInventory(inventoryPullRequests),
+		ticketStatus:  workflow.NewTicketStatusService(git).WithPullRequestInventory(inventoryPullRequests),
 		preferences:   policy.NewPreferencesService(store),
 		doctor:        policy.NewDoctorServiceWithDependencies(git, store, policyInspector, application.runtime.Tools),
 		githubAuth:    githubAuth,

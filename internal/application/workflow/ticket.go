@@ -16,13 +16,18 @@ import (
 // ticket_publish_resume.go, the provider publication in ticket_publication.go,
 // and the shared helpers in ticket_helpers.go.
 type TicketService struct {
-	branches              *branchapp.Service
-	sync                  *branchapp.Synchronizer
-	scratch               *branchapp.ScratchMerger
-	git                   port.GitRepository
-	quality               port.QualityRunner
-	finalQuality          *branchapp.FinalQualityGate
-	publisher             port.PullRequestPublisher
+	branches     *branchapp.Service
+	sync         *branchapp.Synchronizer
+	scratch      *branchapp.ScratchMerger
+	git          port.GitRepository
+	quality      port.QualityRunner
+	finalQuality *branchapp.FinalQualityGate
+	publisher    port.PullRequestPublisher
+	// pullRequests carries the optional provider inventory capability behind the
+	// merged-review-context push guard. Compositions without it keep publishing
+	// under today's behavior; compositions with it refuse to continue a merged
+	// review context instead of silently stacking commits onto it.
+	pullRequests          port.PullRequestInventoryLister
 	integrationLineReturn bool
 	// transportAuthPreflight enables the non-interactive transport probe
 	// before the first push of a publication. Local operator compositions
@@ -79,6 +84,14 @@ func (service *TicketService) WithIntegrationLineReturn(enabled bool) *TicketSer
 // seam instead.
 func (service *TicketService) WithTransportAuthPreflight(enabled bool) *TicketService {
 	service.transportAuthPreflight = enabled
+	return service
+}
+
+// WithPullRequestInventory binds the optional provider inventory capability
+// that measures the review outcome at the push boundary. The publication
+// behavior of compositions without it stays unchanged.
+func (service *TicketService) WithPullRequestInventory(lister port.PullRequestInventoryLister) *TicketService {
+	service.pullRequests = lister
 	return service
 }
 

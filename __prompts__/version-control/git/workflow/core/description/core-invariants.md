@@ -38,7 +38,7 @@ description index below is the navigation map into those leaves.
 || INV-008 | WORKFLOW | Scoped one-time provider-session verification | No | Active |
 || INV-009 | CONSTRAINT | Current hotfix capability boundary | No | Active |
 || INV-010 | CONSTRAINT | Commit-message and pull-request-description content governance | Yes | Active |
-|| INV-011 | WORKFLOW | Completed-pull-request branch detection and post-publication workspace transition | Yes | Active |
+|| INV-011 | WORKFLOW | Completed-pull-request branch detection, the post-`PR_CREATED` continuation frontier recheck, and post-publication workspace transition | Yes | Active |
 || INV-012 | CONSTRAINT | Governed repository birth and the unborn branch context | Yes | Active |
 || INV-013 | CONSTRAINT | Task-bound worktree requirement across the local working-branch lanes | Yes | Active |
 
@@ -59,7 +59,7 @@ description index below is the navigation map into those leaves.
 || 8 | `description/core-invariants/inv-008-provider-session-verification.md` | INV-008 | Provider-session prefetch |
 || 9 | `description/core-invariants/inv-009-hotfix-capability-boundary.md` | INV-009 | Hotfix endpoint family |
 || 10 | `description/core-invariants/inv-010-commit-and-pr-content-governance.md` | INV-010 | Commit content and pull-request description architecture |
-|| 11 | `description/core-invariants/inv-011-completed-pr-branch-detection.md` | INV-011 | Branch-context probe, continuation, post-publication transition |
+|| 11 | `description/core-invariants/inv-011-completed-pr-branch-detection.md` | INV-011 | Branch-context probe, frontier recheck, continuation, post-publication transition |
 || 12 | `description/core-invariants/inv-012-governed-repository-birth.md` | INV-012 | Unborn branch context and birth routing |
 || 13 | `description/core-invariants/inv-013-task-worktree-requirement.md` | INV-013 | Worktree rule and branch-context matrix |
 

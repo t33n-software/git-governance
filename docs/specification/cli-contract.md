@@ -163,6 +163,7 @@ git governance
 ├── workflow
 │   ├── ticket
 │   │   ├── start
+│   │   ├── status
 │   │   └── publish
 │   ├── hotfix
 │   │   ├── start
@@ -681,7 +682,35 @@ working branch. Transfer stable results later in a controlled manner via
 squash or cherry-pick into the official ticket branch.
 ```
 
-## 15. `workflow ticket publish`
+## 15. `workflow ticket status`
+
+```text
+git governance workflow ticket status --key <KEY> --ticket <NUMBER>
+```
+
+Reads the live pull-request state of one allocated ticket: the newest
+provider pull-request record drives the report, and the local surfaces only
+add evidence. The command is a pure query — it never fetches, never mutates,
+never stages, and requires no `--yes` confirmation — so automation can poll
+it freely between agent turns.
+
+The report carries `ticket`, `pullRequestState` (`open`, `merged`, `closed`,
+or `none`), `pullRequestNumber`, `officialBranches`, `worktreePath`,
+`remoteBranchPresent`, `recordedBase`, and an evidence-basis `reason`. The
+value `none` states that the inventory surface was readable and carries no
+record for the ticket; it is a different fact from a read failure, which
+propagates fail-closed. A composition without the provider pull-request
+inventory capability fails with `CONFIGURATION_UNAVAILABLE` naming the
+missing evidence instead of inventing a state.
+
+The status query is the read-only counterpart of the merged-review-context
+push guard: the governed publication path refuses a continuation push of a
+ticket branch whose newest pull request record is merged with
+`BRANCH_PULL_REQUEST_MERGED` (see `workflow ticket publish`). Both surfaces
+measure the same newest-record classification, so the agent and the
+orchestration layer observe one shared truth before deciding continuation.
+
+## 16. `workflow ticket publish`
 
 This command is called after development and local tests. It is not an
 automatically continuing part of `ticket start`.
@@ -770,7 +799,7 @@ git governance --interactive never --yes workflow ticket publish \
 On `scratch/*`, the original `--type`/`--subject` and `--commit-body-file` inputs
 remain required; with ambiguity, `--target` remains mandatory.
 
-## 16. `workflow hotfix start`
+## 17. `workflow hotfix start`
 
 Mandatory options:
 
@@ -880,7 +909,7 @@ ephemeral checkout after the created pull request; the post-publication
 transition to `develop` (see `workflow ticket publish`) is a local operator
 behavior only.
 
-## 17. Release commands
+## 18. Release commands
 
 ### 13.1 `workflow release cut`
 
@@ -1144,7 +1173,7 @@ A born repository is refused fail-closed (`REPOSITORY_ALREADY_BORN`); the
 local genesis is reversible until publication. `--dry-run` prints the complete
 preflight result and the full plan without mutating Git.
 
-## 18. `validate pre-push`
+## 19. `validate pre-push`
 
 This command is the Lefthook and manual pre-push surface.
 
@@ -1163,6 +1192,9 @@ It reads the ref list supplied by Git bounded from stdin and checks:
   born shared lines is allowed when the shared birth predicate proves the
   exact genesis state
 - commit-ticket consistency
+- the merged-review-context push guard: a ticket branch whose newest pull
+  request record is merged is refused with `BRANCH_PULL_REQUEST_MERGED`
+  instead of continuing a terminal review context
 - deletions, non-fast-forward/rewrite attempts, and multiple updates
 - bundle presence and freshness once the bundle adapter is active
 - baseline freshness before the first push
@@ -1183,7 +1215,7 @@ applicable to the genesis publication. There is no flag, environment marker,
 or `--no-verify` path, and every push outside the proven predicate keeps the
 unchanged shared-line prohibition.
 
-## 19. Configuration commands
+## 20. Configuration commands
 
 ```text
 git governance config key add PLATFORM2
@@ -1200,7 +1232,7 @@ Rules:
 - ticket numbers are not stored as a global default
 - commits derive the ticket from the current branch
 
-## 20. `policy describe`
+## 21. `policy describe`
 
 Outputs the active executable policy versioned:
 
@@ -1223,7 +1255,7 @@ Included are:
 Documentation and conformance tests use this output so that no second regex
 truth arises in hooks or examples.
 
-## 21. `doctor`
+## 22. `doctor`
 
 Read-only diagnostics:
 
@@ -1250,7 +1282,7 @@ API sessions remain separate from this and are checked through
 `doctor` installs, repairs, or mutates nothing without a separate explicit
 command.
 
-## 22. Human and JSON output
+## 23. Human and JSON output
 
 ### 19.1 Human
 
@@ -1309,7 +1341,7 @@ How to fix it:
 JSON field names and exit codes are public contracts and are versioned
 compatibly.
 
-## 23. Internal composition
+## 24. Internal composition
 
 Delivery adapters collect inputs and produce commands. Workflows call
 application services directly:
@@ -1333,7 +1365,7 @@ workflow command
 
 Only external consumers and automation use the CLI surface.
 
-## 24. Adoption from the previous tool
+## 25. Adoption from the previous tool
 
 | Existing capability | Target decision |
 |---|---|

@@ -59,7 +59,8 @@ contributor build from source is described in
   and `branch sync-base`
 - `commit create` and `commit validate`
 - `message scaffold`
-- `workflow ticket start` and `workflow ticket publish`
+- `workflow ticket start`, `workflow ticket status`, and
+  `workflow ticket publish`
 - `workflow bootstrap`
 - `workflow hotfix start`, `workflow hotfix publish`, and
   `workflow hotfix propagate`

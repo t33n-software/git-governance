@@ -44,6 +44,8 @@ commit creation and validation
 canonical message-file construction through the governed scaffold endpoint
 read-only ticket-number allocation inventory (next-free number and holders
 before ticket intake)
+read-only ticket status revalidation (live pull-request state of one ticket
+at the continuation frontier)
 ticket start and publication
 task worktree acquisition, inventory, proven-completion prune and removal
 lifecycle
@@ -85,7 +87,12 @@ governed creation of a layout-carrying message file in the operating-system
 temporary area through the atomic collision-safe platform primitive. The
 registry additionally carries the help-anchor class binding of core
 [0.2.1]: level `RO` maps to class S2 and levels `E1`/`E2` map to class S1,
-with the row-marked exceptions of the register tables.
+with the row-marked exceptions of the register tables. The ticket family
+carries the continuation revalidation: the `workflow ticket status` registry
+row covers the live provider pull-request state of one allocated ticket —
+`open`, `merged`, `closed`, or `none` — together with the local allocation
+evidence, as a pure query that never fetches, never mutates, and fails closed
+with `CONFIGURATION_UNAVAILABLE` without the pull-request inventory capability.
 
 **Target State:**
 
