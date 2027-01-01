@@ -16,13 +16,13 @@ import (
 // ticket_publish_resume.go, the provider publication in ticket_publication.go,
 // and the shared helpers in ticket_helpers.go.
 type TicketService struct {
-	branches              *branchapp.Service
-	sync                  *branchapp.Synchronizer
-	scratch               *branchapp.ScratchMerger
-	git                   port.GitRepository
-	quality               port.QualityRunner
-	finalQuality          *branchapp.FinalQualityGate
-	publisher             port.PullRequestPublisher
+	branches     *branchapp.Service
+	sync         *branchapp.Synchronizer
+	scratch      *branchapp.ScratchMerger
+	git          port.GitRepository
+	quality      port.QualityRunner
+	finalQuality *branchapp.FinalQualityGate
+	publisher    port.PullRequestPublisher
 	// pullRequests carries the optional provider inventory capability behind the
 	// merged-review-context push guard. Compositions without it keep publishing
 	// under today's behavior; compositions with it refuse to continue a merged
