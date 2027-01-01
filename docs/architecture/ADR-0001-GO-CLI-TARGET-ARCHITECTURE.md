@@ -172,10 +172,10 @@ Go remains the right language. The project-specific MCDA prioritizes Go for this
 Target state:
 
 - Language version: Go 1.27
-- Pinned build toolchain: Go 1.27.4
+- Pinned build toolchain: Go 1.27.5
 - cgo: disabled as long as no documented adapter needs it
 
-The toolchain is installed on the development machine as Go 1.27.4. Domain,
+The toolchain is installed on the development machine as Go 1.27.5. Domain,
 adapter, application, CLI, and local Git integration tests are executed.
 Cross-platform release smoke tests and signing remain separate release gates.
 
@@ -597,10 +597,10 @@ Mandatory gates:
 
 Current verification status: the modular Go core, the CLI, the local Git
 integration, whitebox tests, and fuzz smokes are implemented in the
-repository. The binding current evidence is maintained exclusively in
-`docs/TRACEABILITY.md`. Release publication, native macOS/Linux smokes,
-signing, package manager publication, and remote branch protection remain
-separate delivery gates not yet locally provable.
+repository. The binding current evidence lives in the version-pinned changelog
+leaves, the executable test suite, and the CI lane records. Release publication,
+native macOS/Linux smokes, signing, package manager publication, and remote
+branch protection remain separate delivery gates not yet locally provable.
 
 ## 18. Consequences
 

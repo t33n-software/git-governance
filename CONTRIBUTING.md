@@ -2,7 +2,7 @@
 
 ## Development prerequisites
 
-- Go 1.27.4; `go.mod` pins `go 1.27` plus `toolchain go1.27.4`
+- Go 1.27.5; `go.mod` pins `go 1.27` plus `toolchain go1.27.5`
 - Git 2.53 or newer recommended
 
 ```powershell
@@ -106,7 +106,7 @@ gate:
 ```json
 {
   "schemaVersion": 4,
-  "toolchain": { "language": "go", "version": "1.27.4" },
+  "toolchain": { "language": "go", "version": "1.27.5" },
   "extends": [],
   "gates": [
     {
